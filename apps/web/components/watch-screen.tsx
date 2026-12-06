@@ -1738,29 +1738,29 @@ export function WatchScreen({
           fullscreenTargetRef={fullscreenTargetRef}
           topRightControls={(() => {
             const hasEpisodes = mediaType === 'tv' && season != null && episode != null && Boolean(seasons?.length);
-            const handoff = canHandOffToCuboPlayer(playbackConnection.current) ? (
-              <CuboPlayerButton besideEpisodes={hasEpisodes} onClick={playInCuboPlayer} />
-            ) : null;
-            return hasEpisodes || handoff ? (
+            if (!hasEpisodes) return null;
+            // The Cubo Player handoff sits beside Episodes only: movies keep
+            // the top-right corner empty.
+            return (
               <>
-                {handoff}
-                {hasEpisodes ? (
-            <PlayerEpisodes
-              showId={mediaId}
-              seasons={seasons!}
-              season={season!}
-              episode={episode!}
-              open={episodesOpen}
-              onOpen={() => setEpisodesOpen(true)}
-              onClose={() => setEpisodesOpen(false)}
-              onNavigate={() => {
-                playerFlushRef.current?.();
-                setEpisodesOpen(false);
-              }}
-            />
+                {canHandOffToCuboPlayer(playbackConnection.current) ? (
+                  <CuboPlayerButton onClick={playInCuboPlayer} />
                 ) : null}
+                <PlayerEpisodes
+                  showId={mediaId}
+                  seasons={seasons!}
+                  season={season!}
+                  episode={episode!}
+                  open={episodesOpen}
+                  onOpen={() => setEpisodesOpen(true)}
+                  onClose={() => setEpisodesOpen(false)}
+                  onNavigate={() => {
+                    playerFlushRef.current?.();
+                    setEpisodesOpen(false);
+                  }}
+                />
               </>
-            ) : null;
+            );
           })()}
           menuOpen={episodesOpen}
           src={videoUrl}
@@ -1955,16 +1955,14 @@ function AudioPrompt({
   );
 }
 
-function CuboPlayerButton({ besideEpisodes, onClick }: { besideEpisodes: boolean; onClick: () => void }) {
+function CuboPlayerButton({ onClick }: { onClick: () => void }) {
   return (
     <button
       type="button"
       aria-label="Play in Cubo Player"
       title="Play in Cubo Player"
       onClick={onClick}
-      className={`pointer-events-auto absolute top-4 z-20 flex h-10 w-10 cursor-pointer items-center justify-center rounded-full bg-black/55 text-white backdrop-blur-md transition-colors hover:bg-black/80 sm:top-6 ${
-        besideEpisodes ? 'right-16 sm:right-[4.5rem]' : 'right-4 sm:right-6'
-      }`}
+      className="pointer-events-auto absolute right-16 top-4 z-20 flex h-10 w-10 cursor-pointer items-center justify-center rounded-full bg-black/55 text-white backdrop-blur-md transition-colors hover:bg-black/80 sm:right-[4.5rem] sm:top-6"
     >
       <LuMonitorPlay size={20} />
     </button>

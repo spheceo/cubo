@@ -51,7 +51,8 @@ Tailscale link, 2026-11-06). Cubo Player instead:
 ## Web app handoff
 
 Core advertises `nativePlayer: true` in `/v1/health`. On a Mac desktop the
-web player shows a "Play in Cubo Player" button next to Episodes; it saves
+web player shows a "Play in Cubo Player" button next to Episodes (shows
+only: movies have no button in the top-right corner); it saves
 progress, opens the link (Core address and token, magnet, file index,
 position, audio language, and the library entry as base64url JSON) and
 leaves the player. Cubo Player opens its own native session at that

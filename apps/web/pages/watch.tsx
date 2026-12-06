@@ -50,7 +50,7 @@ export function WatchPage() {
   const subtitle =
     mediaType === 'tv' && resolvedSeason != null && resolvedEpisode != null
       ? `S${resolvedSeason} E${resolvedEpisode}${currentEpisode?.name ? ` · ${currentEpisode.name}` : ''}`
-      : null;
+      : details.data.releaseDate.slice(0, 4) || null;
 
   return (
     <div ref={fullscreenTargetRef} className="fixed inset-0 bg-black">

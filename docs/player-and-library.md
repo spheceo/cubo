@@ -80,6 +80,9 @@
 
 ## Controls
 
+- The top bar reads the title, then "S1 E4 · Episode name" for an episode
+  or the release year for a movie.
+
 - The captions button and the Subtitles settings row only show when the
   title has subtitle tracks.
 - Turning captions on picks the viewer's last-picked caption language,
