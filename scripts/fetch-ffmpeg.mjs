@@ -32,10 +32,12 @@ import { fileURLToPath } from 'node:url';
 // macOS: Martin Riedl's signed release builds (ffmpeg 9.0.1).
 const RIEDL = 'https://ffmpeg.martin-riedl.de/download/macos';
 // Windows + Linux: BtbN autobuild, pinned tag, ffmpeg release branch 9.0.
-// Note: BtbN prunes dated autobuilds aggressively — a release that worked
-// yesterday can 404 today. Repin to a live autobuild when cutting releases.
-const BTBN_TAG = 'autobuild-2026-11-06-12-50';
-const BTBN_BUILD = 'n9.0.2-47-gb204e94e90';
+// BtbN prunes its daily autobuilds within weeks but keeps the month-end
+// ones (autobuild-YYYY-MM-<last day>-…), so pin a month-end build: a daily
+// pin 404s at the next release. BtbN stopped building 9.0 at the end of
+// November 2026 (9.1 and 8.1 since); 2026-10-31 is the last month-end 9.0.
+const BTBN_TAG = 'autobuild-2026-10-31-12-59';
+const BTBN_BUILD = 'n9.0.2-39-g7adfbe40dc';
 const BTBN = `https://github.com/BtbN/FFmpeg-Builds/releases/download/${BTBN_TAG}`;
 
 /** Per-triple pinned sources. `riedl` entries are one zip per tool; `btbn`
@@ -66,19 +68,19 @@ const SOURCES = {
   'x86_64-pc-windows-msvc': {
     kind: 'btbn',
     url: `${BTBN}/ffmpeg-${BTBN_BUILD}-win64-gpl-9.0.zip`,
-    sha256: '8436c89156c3695659bf968e26bab5b08351ed8c86c3e9dbe3d6cc66a23af0a8',
+    sha256: '693f3e224bc184b40524a62ca47526cfebaf2504414021b92fe75f677ad868b9',
     bundleDir: `ffmpeg-${BTBN_BUILD}-win64-gpl-9.0`,
   },
   'x86_64-unknown-linux-gnu': {
     kind: 'btbn',
     url: `${BTBN}/ffmpeg-${BTBN_BUILD}-linux64-gpl-9.0.tar.xz`,
-    sha256: 'f44c6aa39c1b258d3ceafcee26d961445afdb810c8a1ffe85c4ba6a55b6ce60b',
+    sha256: '73e29a56974ae5a651133a04584c7483b21afe941e17dc91d79814a758b608d3',
     bundleDir: `ffmpeg-${BTBN_BUILD}-linux64-gpl-9.0`,
   },
   'aarch64-unknown-linux-gnu': {
     kind: 'btbn',
     url: `${BTBN}/ffmpeg-${BTBN_BUILD}-linuxarm64-gpl-9.0.tar.xz`,
-    sha256: '12c2ecc52da7389256107843521af09cdb0eb6c4d45f56ccad3ea1c65de66767',
+    sha256: '6cad88ae5bcec356cfc5d7979a036cc4007128201928a0cf243df3db483276cc',
     bundleDir: `ffmpeg-${BTBN_BUILD}-linuxarm64-gpl-9.0`,
   },
 };

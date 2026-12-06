@@ -29,7 +29,10 @@ forever.
 `scripts/binaries/` (gitignored) with target-triple names. CI packs them
 next to the CLI binary, where `transcode.rs::find_tool` looks first.
 Downloads are pinned to exact upstream builds and verified against SHA-256
-hashes recorded in the script (see [security.md](security.md)). The static
+hashes recorded in the script (see [security.md](security.md)). Windows and
+Linux come from BtbN, which prunes daily autobuilds within weeks: pin a
+month-end autobuild (`autobuild-YYYY-MM-<last day>-…`), which BtbN keeps,
+and check the hashes against that release's `checksums.sha256`. The static
 builds are GPL — fine to distribute as separate subprocess executables
 alongside MIT Cubo, never link them.
 
