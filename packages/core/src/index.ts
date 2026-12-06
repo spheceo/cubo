@@ -9,8 +9,7 @@ export interface MediaSummary {
   backdropPath: string | null;
   releaseDate: string;
   voteAverage: number;
-  /** TMDB genre ids — used for client-side filter matching (e.g. related
-   *  picks on Discover). Absent when the provider can't supply them. */
+  /** TMDB genre ids. Absent when the provider can't supply them. */
   genreIds?: number[];
   /** TMDB's popularity score, for ordering lists merged from several
    *  queries; absent when the provider has none. */

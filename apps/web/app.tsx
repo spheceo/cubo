@@ -10,7 +10,6 @@ import { WatchOriginTracker } from '@/components/watch-origin';
 import { SiteFooter } from '@/components/site-footer';
 import { SiteHeader } from '@/components/site-header';
 import { CatalogPage } from '@/pages/catalog';
-import { DiscoverPage } from '@/pages/discover';
 import { HomePage } from '@/pages/home';
 import { LibraryPage } from '@/pages/library';
 import { NotFoundPage } from '@/pages/not-found';
@@ -62,7 +61,6 @@ export function App() {
                 <Route index element={<HomePage />} />
                 <Route path="movies" element={<CatalogPage mediaType="movie" />} />
                 <Route path="tv-shows" element={<CatalogPage mediaType="tv" />} />
-                <Route path="discover" element={<DiscoverPage />} />
                 <Route path="search" element={<SearchPage />} />
                 <Route path="library" element={<LibraryPage />} />
                 <Route path="services/:id" element={<ServicePage />} />

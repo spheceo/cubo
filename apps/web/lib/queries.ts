@@ -1,5 +1,5 @@
 import type { DiscoverQuery, MediaType, SubtitleReleaseHint } from '@cubo/core';
-import { infiniteQueryOptions, QueryClient, queryOptions } from '@tanstack/react-query';
+import { QueryClient, queryOptions } from '@tanstack/react-query';
 import { catalog } from './api';
 
 /** Shared client: TMDB data barely changes minute to minute, so revisits and
@@ -26,16 +26,7 @@ export const tmdbQueries = {
       queryKey: ['tmdb', 'collection', mediaType, collection],
       queryFn: () => catalog.tmdb.collection(mediaType, collection),
     }),
-  /** Pages accumulate under one key so "load more" appends instead of
-   *  replacing the grid. */
-  discover: (query: Omit<DiscoverQuery, 'page'>) =>
-    infiniteQueryOptions({
-      queryKey: ['tmdb', 'discover', query],
-      queryFn: ({ pageParam }) => catalog.tmdb.discover({ ...query, page: pageParam }),
-      initialPageParam: 1,
-      getNextPageParam: (last) => (last.page < last.totalPages ? last.page + 1 : undefined),
-    }),
-  /** One page on its own, keyed like Discover's one-off page fetches. */
+  /** One page of TMDB discover (service pages). */
   discoverPage: (query: DiscoverQuery) =>
     queryOptions({
       queryKey: ['tmdb', 'discover', 'page', { ...query, page: query.page ?? 1 }],
