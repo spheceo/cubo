@@ -130,3 +130,79 @@ export function loadSubtitleCues(src: string): Promise<SubtitleCue[]> {
   cueCache.set(src, load);
   return load;
 }
+
+// ---------------------------------------------------------------------------
+// Release matching. A subtitle is timed on one release: an HDTV capture
+// carries the broadcast's cuts and lead-in, a Blu-ray or web release the
+// master's. The provider lists tracks by title id in its own order, so the
+// first English track is often timed on some other release and runs
+// seconds behind (or drifts). Tracks are ranked against the playing file.
+
+type ReleaseSource = 'bluray' | 'web' | 'hdtv' | 'dvd';
+
+export type ReleaseTraits = { group: string | null; source: ReleaseSource | null };
+
+const SOURCE_PATTERNS: [ReleaseSource, RegExp][] = [
+  ['bluray', /\b(blu-?ray|bdrip|brrip|bdremux|bd25|bd50|remux)\b/],
+  ['web', /\b(web-?dl|web-?rip|webrip|web|amzn|nf|dsnp|hmax|atvp|hulu|pcok|pmtp)\b/],
+  ['hdtv', /\b(hdtv|pdtv|sdtv|dsr|tvrip|hdtvrip)\b/],
+  ['dvd', /\b(dvdrip|dvdr|dvd)\b/],
+];
+
+/** The group and source a release name declares, e.g.
+ *  "Show.S02E01.720p.BluRay.x264-DEMAND.mkv" → DEMAND, bluray. */
+export function releaseTraits(name: string | null | undefined): ReleaseTraits {
+  if (!name) return { group: null, source: null };
+  const base = (name.split(/[\\/]/).pop() ?? name)
+    .replace(/\.(mkv|mp4|m4v|avi|ts|srt|vtt|ass|ssa|sub)$/i, '')
+    .replace(/(\s*\[[^\]]*\])+$/, '')
+    .trim();
+  const lower = base.toLowerCase().replace(/[._ ]+/g, ' ');
+  const source = SOURCE_PATTERNS.find(([, pattern]) => pattern.test(lower))?.[0] ?? null;
+  const tail = /-([a-z0-9]+)$/i.exec(base)?.[1] ?? null;
+  // "WEB-DL" at the end is a source, not a group.
+  const group = tail && !/^(dl|rip)$/i.test(tail) ? tail.toLowerCase() : null;
+  return { group, source };
+}
+
+function releaseScore(
+  track: { release?: string; hashMatch?: boolean },
+  playing: ReleaseTraits,
+): number {
+  if (track.hashMatch) return 1000;
+  const traits = releaseTraits(track.release);
+  let score = 0;
+  if (playing.group && traits.group === playing.group) score += 100;
+  if (playing.source && traits.source) {
+    if (traits.source === playing.source) score += 30;
+    // Web releases and Blu-rays usually share the master's timing; an
+    // HDTV capture or a DVD does not.
+    else if (
+      (traits.source === 'web' && playing.source === 'bluray') ||
+      (traits.source === 'bluray' && playing.source === 'web')
+    ) {
+      score += 15;
+    }
+  }
+  return score;
+}
+
+/** Orders tracks best match first for the playing release (`releases`:
+ *  its file name, then the torrent's name, which fills in what the file
+ *  name leaves out). Ties keep the provider's order. */
+export function rankSubtitleTracks<T extends { release?: string; hashMatch?: boolean }>(
+  tracks: T[],
+  releases: (string | null | undefined)[],
+): T[] {
+  const playing = releases.reduce<ReleaseTraits>(
+    (merged, name) => {
+      const traits = releaseTraits(name);
+      return { group: merged.group ?? traits.group, source: merged.source ?? traits.source };
+    },
+    { group: null, source: null },
+  );
+  return tracks
+    .map((track, index) => ({ track, index, score: releaseScore(track, playing) }))
+    .sort((a, b) => b.score - a.score || a.index - b.index)
+    .map((entry) => entry.track);
+}

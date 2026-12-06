@@ -92,7 +92,7 @@ import { needsReencode, rememberReencode } from '@/lib/decode-fallback';
 import { detectRecapPreview, endWindow, recapWindow, withDialogueCredits, withRecapPreview } from '@/lib/recap-preview';
 import { forgetSource, loadShowSource, loadSource, rememberShowSource, rememberSource } from '@/lib/source-affinity';
 import { recentStalls, stalledTooLong, stuckAtPlayhead, stalledWithin, type Stall } from '@/lib/starvation';
-import { loadSubtitleCues, type SubtitleCue } from '@/lib/subtitles';
+import { loadSubtitleCues, rankSubtitleTracks, type SubtitleCue } from '@/lib/subtitles';
 import { useDrawerDialog } from '@/lib/use-drawer-dialog';
 import { prefetchTitle, rankForPlayback } from '@/lib/source-prefetch';
 import { fetchStreams } from '@/lib/stream-cache';
@@ -239,6 +239,9 @@ export function WatchScreen({
    *  Null until Core computes it; subtitle lookup upgrades itself when it
    *  lands, replacing title-ID-matched tracks with release-exact ones. */
   const [subtitleMatch, setSubtitleMatch] = useState<SubtitleReleaseHint | null>(null);
+  /** The playing file's name, then the torrent's: subtitle tracks are
+   *  ranked against the release they name. */
+  const [playingRelease, setPlayingRelease] = useState<(string | null)[]>([]);
   /** Intro/credits windows for the file actually playing — per-source, so a
    *  fallback switch clears the previous file's timings. */
   const [skipSegments, setSkipSegments] = useState<SkipSegments | null>(null);
@@ -831,6 +834,7 @@ export function WatchScreen({
     activeInfoHashRef.current = stream.infoHash;
     setActiveKey(streamKey(stream));
     setSubtitleMatch(null);
+    setPlayingRelease([ready.fileName ?? null, stream.title.split('\n')[0] || null]);
     setSkipSegments(null);
     sessionRef.current = { connection, id: ready.id };
     setReencoding(ready.videoTranscode === true);
@@ -1241,7 +1245,9 @@ export function WatchScreen({
       .fetchQuery(streamQueries.subtitles(mediaType, imdbId, season, episode, subtitleMatch))
       .then((tracks) => {
         if (cancelled) return;
-        const prepared = prepareSubtitles(tracks);
+        // Per language, the track timed on the playing release (or the
+        // nearest one) comes first, so it is the one the menu keeps.
+        const prepared = prepareSubtitles(rankSubtitleTracks(tracks, playingRelease));
         // Upgrade passes must never leave the viewer worse off: a release
         // match that comes up empty (provider doesn't know this hash) keeps
         // the title-ID tracks already on screen.
@@ -1256,7 +1262,7 @@ export function WatchScreen({
     return () => {
       cancelled = true;
     };
-  }, [mediaType, imdbId, season, episode, subtitleMatch]);
+  }, [mediaType, imdbId, season, episode, subtitleMatch, playingRelease]);
 
   const savePlaybackProgress = useCallback(
     (

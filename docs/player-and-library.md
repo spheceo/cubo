@@ -85,6 +85,15 @@
 
 - The captions button and the Subtitles settings row only show when the
   title has subtitle tracks.
+- Subtitles are timed on one release, and the provider (OpenSubtitles via
+  the Stremio addon) lists them in its own order whatever file is
+  playing; it ignores the `filename` hint. Within each language the menu
+  keeps the track that best matches the playing release
+  (`rankSubtitleTracks`): a hash match, then the same release group
+  (`-DEMAND`), then the same source (Blu-ray and web count as close, HDTV
+  and DVD do not), read from the file name and then the torrent name.
+  Ties keep the provider's order. An HDTV track on a web or Blu-ray file
+  runs seconds behind.
 - Turning captions on picks the viewer's last-picked caption language,
   else English wherever it sits in the provider's list, else the first
   track (`preferredSubtitleId`). The menu keeps the provider's order and

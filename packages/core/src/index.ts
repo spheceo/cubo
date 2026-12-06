@@ -79,6 +79,11 @@ export interface SubtitleTrack {
   id: string;
   url: string;
   language: string;
+  /** The release the track was timed on ("Show.S02E01.HDTV.x264-LOL"),
+   *  when the provider says. */
+  release?: string;
+  /** The provider matched the track to the playing file's hash. */
+  hashMatch?: boolean;
 }
 
 export interface LibraryItem {
@@ -379,6 +384,10 @@ type SubtitleRaw = {
   id?: string;
   url?: string;
   lang?: string;
+  /** How the provider found it: `h` by file hash, `i` by IMDb id. */
+  m?: string;
+  movieReleaseName?: string;
+  subtitleFileName?: string;
 };
 
 // ---------------------------------------------------------------------------
@@ -1116,6 +1125,8 @@ export function createClient(config?: CuboClientConfig): CuboClient {
             id: track.id as string,
             url: track.url as string,
             language: track.lang as string,
+            release: track.movieReleaseName || track.subtitleFileName || undefined,
+            hashMatch: track.m === 'h',
           }));
       },
     },

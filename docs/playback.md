@@ -182,4 +182,8 @@ against a local swarm with a virtual player (see `soak_tests.rs`).
 
 - **Subtitle timing:** session playlists use absolute movie time. Remaining
   validation: compare cues against audio on real remuxed sources with
-  unusual keyframe intervals.
+  unusual keyframe intervals. Tracks are now ranked by release (see
+  player-and-library.md); still open: the release hash goes to the addon
+  as a query string, which it ignores (it reads hints only from the path
+  segment, and the proxy allowlists forbid `&` there), and the provider's
+  `fpsMilli` is unused because Core does not report the file's frame rate.
