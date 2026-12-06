@@ -94,23 +94,6 @@ export function completedNearEnd(item: LibraryItem): boolean {
   );
 }
 
-/** Playhead time, summed across a show's episodes, that counts as being
- *  into it when no episode is finished yet. */
-export const INVESTED_SHOW_SECONDS = 20 * 60;
-
-/** The viewer is really watching this show, not just peeked at it: an
- *  episode finished, or twenty minutes in across its episodes. Ten seconds
- *  of episode one does not earn the Home hero. */
-export function investedInShow(history: LibraryItem[] | undefined, showId: number): boolean {
-  let seconds = 0;
-  for (const row of history ?? []) {
-    if (row.mediaType !== 'tv' || row.mediaId !== showId) continue;
-    if (completedNearEnd(row)) return true;
-    seconds += row.positionSeconds;
-  }
-  return seconds >= INVESTED_SHOW_SECONDS;
-}
-
 /** How many Continue Watching cards a row shows. */
 export const CONTINUE_WATCHING_LIMIT = 8;
 
@@ -274,6 +257,21 @@ export function continueWatchingEntries(
   return entries
     .sort((a, b) => Number(b.newEpisode) - Number(a.newEpisode))
     .slice(0, CONTINUE_WATCHING_LIMIT);
+}
+
+/** The show Home's hero plays: the highest show in Continue Watching with an
+ *  episode out to play (the row's order, so a new episode leads, then the
+ *  show watched last). A caught-up show waiting on its next episode gives
+ *  way to the next one. Any card in the row qualifies: the row already
+ *  skips accidental opens. */
+export function heroShowEntry(entries: ContinueWatchingEntry[]): ContinueWatchingEntry | undefined {
+  return entries.find(
+    (entry) =>
+      entry.item.mediaType === 'tv' &&
+      entry.kind !== 'waiting' &&
+      entry.season != null &&
+      entry.episode != null,
+  );
 }
 
 export function watchHistoryItems(

@@ -5,7 +5,7 @@ import {
   continueWatchingCandidates,
   continueWatchingEntries,
   historyForEpisode,
-  investedInShow,
+  heroShowEntry,
   latestHistoryForTitle,
   watchHistoryItems,
 } from './library';
@@ -264,23 +264,28 @@ test('a finished show waits for its details before it gets a card', () => {
   assert.deepEqual(entriesFor([finishedEpisode(1, 1, 3, daysAgoMs(1))], []), []);
 });
 
-test('a show earns the Home hero once an episode is finished or twenty minutes are in', () => {
-  const peek = item({ key: 'tv:7:1:1', mediaId: 7, lastWatchedAt: 1, positionSeconds: 10, progress: 0.003 });
-  assert.equal(investedInShow([peek], 7), false);
-
-  const twoEpisodes = [
-    item({ key: 'tv:7:1:1', mediaId: 7, lastWatchedAt: 1, positionSeconds: 700 }),
-    item({ key: 'tv:7:1:2', mediaId: 7, episode: 2, lastWatchedAt: 2, positionSeconds: 600 }),
-  ];
-  assert.equal(investedInShow(twoEpisodes, 7), true);
-
-  const finished = item({
-    key: 'tv:7:1:1',
-    mediaId: 7,
-    lastWatchedAt: 1,
-    positionSeconds: 3590,
-    progress: 0.998,
+test('the Home hero takes the highest show in Continue Watching, however briefly watched', () => {
+  const movie = item({
+    key: 'movie:3',
+    mediaType: 'movie',
+    mediaId: 3,
+    season: null,
+    episode: null,
+    lastWatchedAt: 30,
   });
-  assert.equal(investedInShow([finished, peek], 7), true);
-  assert.equal(investedInShow([finished], 8), false);
+  const fresh = item({ key: 'tv:7:1:1', mediaId: 7, lastWatchedAt: 20, positionSeconds: 60, progress: 0.02 });
+  const older = item({ key: 'tv:8:1:4', mediaId: 8, episode: 4, lastWatchedAt: 10 });
+  const entries = entriesFor([movie, fresh, older], []);
+  assert.equal(heroShowEntry(entries)?.item.key, 'tv:7:1:1');
+});
+
+test('a caught-up show gives the Home hero to the next show', () => {
+  const caughtUp = finishedEpisode(1, 1, 8, daysAgoMs(1));
+  const next = item({ key: 'tv:2:1:3', mediaId: 2, episode: 3, lastWatchedAt: daysAgoMs(2) });
+  const entries = entriesFor(
+    [caughtUp, next],
+    [details({ id: 1, status: 'Returning Series', lastEpisode: { seasonNumber: 1, episodeNumber: 8, name: '', airDate: dayOffset(-3) } })],
+  );
+  assert.equal(entries[0]?.kind, 'waiting');
+  assert.equal(heroShowEntry(entries)?.item.key, 'tv:2:1:3');
 });

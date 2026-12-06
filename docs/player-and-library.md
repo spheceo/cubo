@@ -141,11 +141,11 @@
   and next-episode season queries. Keep it to Week / Month / List views.
 - Home's hero is the episode strip while a show is in progress: the
   first Continue Watching card that is a show with an episode out to
-  play (so a new episode leads) and that the viewer is really into
-  (`investedInShow`: an episode finished, or 20 minutes in across its
-  episodes; ten seconds of a pilot does not count), with that season's
-  aired episodes along the bottom (`episode-strip-hero.tsx`). A show
-  caught up and waiting on its next episode gives way to the next one. Picking an episode moves the hero
+  play (`heroShowEntry`; the row's order, so a new episode leads, then
+  the show watched last), with that season's aired episodes along the
+  bottom (`episode-strip-hero.tsx`). Any show in the row qualifies, however
+  briefly watched. A show caught up and waiting on its next episode gives
+  way to the next one. Picking an episode moves the hero
   onto it without leaving the page; Play starts the picked one. That
   show's card stays out of the Continue Watching row below. Without one,
   Home falls back to the rotating featured hero. The hero waits for the

@@ -9,7 +9,7 @@ import { MotionReveal } from '@/components/motion-reveal';
 import { HeroSkeleton, MediaRowsSkeleton } from '@/components/page-skeletons';
 import { ServicesRow } from '@/components/services-row';
 import { WatchLaterList } from '@/components/watch-later-list';
-import { investedInShow } from '@/lib/library';
+import { heroShowEntry } from '@/lib/library';
 import { useFeaturedTitle } from '@/lib/use-featured-title';
 import { tmdbQueries } from '@/lib/queries';
 import { useDocumentTitle } from '@/lib/use-document-title';
@@ -29,18 +29,10 @@ export function HomePage() {
     enabled: featuredId != null,
   });
 
-  // A show in progress takes the hero: the most recent one the viewer is
-  // really into with an episode out to play (new episodes lead). A show
-  // caught up and waiting on its next episode gives way to the next one.
+  // A show in progress takes the hero: the highest one in Continue
+  // Watching with an episode out to play.
   const { entries, settled } = useContinueWatching();
-  const stripEntry = entries.find(
-    (entry) =>
-      entry.item.mediaType === 'tv' &&
-      entry.kind !== 'waiting' &&
-      entry.season != null &&
-      entry.episode != null &&
-      investedInShow(library?.history, entry.item.mediaId),
-  );
+  const stripEntry = heroShowEntry(entries);
   const stripShow = useQuery({
     ...tmdbQueries.details('tv', stripEntry?.item.mediaId ?? 0),
     enabled: stripEntry != null,
