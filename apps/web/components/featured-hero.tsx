@@ -5,7 +5,7 @@ import { useEffect, useRef, useState } from 'react';
 import { IoMdInformationCircleOutline } from 'react-icons/io';
 import { Link } from '@/components/link';
 import { formatRuntime } from '@/lib/format';
-import { episodeLabel, latestHistoryForTitle, playButtonLabel, watchLaterItem } from '@/lib/library';
+import { completedNearEnd, episodeLabel, latestHistoryForTitle, playButtonLabel, watchLaterItem } from '@/lib/library';
 import { AutoPreview } from './auto-preview';
 import { useCore } from './core-provider';
 import { EpisodeList } from './episode-list';
@@ -50,7 +50,13 @@ export function FeaturedHero({ item, kind: kindOverride }: { item: MediaDetails;
     item.mediaType === 'tv'
       ? watchHref(item, resumeSeason, resume?.episode ?? 1)
       : watchHref(item);
-  const playLabel = playButtonLabel(item.mediaType, resume, firstSeason ?? 1);
+  // A movie part-watched continues, with the time it has left.
+  const movieStarted =
+    item.mediaType === 'movie' && resume != null && !completedNearEnd(resume) && resume.positionSeconds >= 5;
+  const playLabel = movieStarted ? 'Continue' : playButtonLabel(item.mediaType, resume, firstSeason ?? 1);
+  const minutesLeft = movieStarted
+    ? Math.max(1, Math.round((resume.durationSeconds - resume.positionSeconds) / 60))
+    : null;
 
   const details = [
     year,
@@ -59,7 +65,9 @@ export function FeaturedHero({ item, kind: kindOverride }: { item: MediaDetails;
       ? item.numberOfSeasons
         ? `${item.numberOfSeasons} ${item.numberOfSeasons === 1 ? 'Season' : 'Seasons'}`
         : null
-      : formatRuntime(item.runtime),
+      : minutesLeft != null
+        ? `${minutesLeft}m left`
+        : formatRuntime(item.runtime),
   ].filter(Boolean) as string[];
 
   // Kino clears the metadata out of the way once a preview is playing, then

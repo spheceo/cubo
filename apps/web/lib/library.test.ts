@@ -5,7 +5,7 @@ import {
   continueWatchingCandidates,
   continueWatchingEntries,
   historyForEpisode,
-  heroShowEntry,
+  heroEntry,
   latestHistoryForTitle,
   watchHistoryItems,
 } from './library';
@@ -264,7 +264,7 @@ test('a finished show waits for its details before it gets a card', () => {
   assert.deepEqual(entriesFor([finishedEpisode(1, 1, 3, daysAgoMs(1))], []), []);
 });
 
-test('the Home hero takes the highest show in Continue Watching, however briefly watched', () => {
+test('the Home hero takes the highest card in Continue Watching, however briefly watched', () => {
   const movie = item({
     key: 'movie:3',
     mediaType: 'movie',
@@ -275,8 +275,8 @@ test('the Home hero takes the highest show in Continue Watching, however briefly
   });
   const fresh = item({ key: 'tv:7:1:1', mediaId: 7, lastWatchedAt: 20, positionSeconds: 60, progress: 0.02 });
   const older = item({ key: 'tv:8:1:4', mediaId: 8, episode: 4, lastWatchedAt: 10 });
-  const entries = entriesFor([movie, fresh, older], []);
-  assert.equal(heroShowEntry(entries)?.item.key, 'tv:7:1:1');
+  assert.equal(heroEntry(entriesFor([movie, fresh, older], []))?.item.key, 'movie:3');
+  assert.equal(heroEntry(entriesFor([fresh, older, { ...movie, lastWatchedAt: 5 }], []))?.item.key, 'tv:7:1:1');
 });
 
 test('a caught-up show gives the Home hero to the next show', () => {
@@ -287,5 +287,5 @@ test('a caught-up show gives the Home hero to the next show', () => {
     [details({ id: 1, status: 'Returning Series', lastEpisode: { seasonNumber: 1, episodeNumber: 8, name: '', airDate: dayOffset(-3) } })],
   );
   assert.equal(entries[0]?.kind, 'waiting');
-  assert.equal(heroShowEntry(entries)?.item.key, 'tv:2:1:3');
+  assert.equal(heroEntry(entries)?.item.key, 'tv:2:1:3');
 });

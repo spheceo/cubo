@@ -148,15 +148,16 @@
 - The Library schedule (`release-schedule.tsx`) covers every TV show in the
   history, not just Continue Watching, built from the cached TMDB details
   and next-episode season queries. Keep it to Week / Month / List views.
-- Home's hero is the episode strip while a show is in progress: the
-  first Continue Watching card that is a show with an episode out to
-  play (`heroShowEntry`; the row's order, so a new episode leads, then
-  the show watched last), with that season's aired episodes along the
-  bottom (`episode-strip-hero.tsx`). Any show in the row qualifies, however
-  briefly watched. A show caught up and waiting on its next episode gives
-  way to the next one. Picking an episode moves the hero
+- Home's hero is whatever is highest in Continue Watching with something
+  to play (`heroEntry`; the row's order, so a new episode leads, then the
+  title watched last). Any card in the row qualifies, however briefly
+  watched. A show caught up and waiting on its next episode gives way to
+  the next card. A movie gets the featured hero as "Continue Watching •
+  year • 37m left" with Continue. A show gets the episode strip, with
+  that season's aired episodes along the bottom
+  (`episode-strip-hero.tsx`). Picking an episode moves the hero
   onto it without leaving the page; Play starts the picked one. That
-  show's card stays out of the Continue Watching row below. Without one,
+  title's card stays out of the Continue Watching row below. Without one,
   Home falls back to the rotating featured hero. The hero waits for the
   library so it never swaps a moment after the page appears.
 - The strip and backdrop move on transforms and crossfades only

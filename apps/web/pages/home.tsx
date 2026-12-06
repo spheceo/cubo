@@ -9,7 +9,7 @@ import { MotionReveal } from '@/components/motion-reveal';
 import { HeroSkeleton, MediaRowsSkeleton } from '@/components/page-skeletons';
 import { ServicesRow } from '@/components/services-row';
 import { WatchLaterList } from '@/components/watch-later-list';
-import { heroShowEntry } from '@/lib/library';
+import { heroEntry } from '@/lib/library';
 import { useFeaturedTitle } from '@/lib/use-featured-title';
 import { tmdbQueries } from '@/lib/queries';
 import { useDocumentTitle } from '@/lib/use-document-title';
@@ -29,13 +29,14 @@ export function HomePage() {
     enabled: featuredId != null,
   });
 
-  // A show in progress takes the hero: the highest one in Continue
-  // Watching with an episode out to play.
+  // Something in progress takes the hero: the highest card in Continue
+  // Watching with something to play. A show gets the episode strip, a
+  // movie the featured hero with Continue.
   const { entries, settled } = useContinueWatching();
-  const stripEntry = heroShowEntry(entries);
-  const stripShow = useQuery({
-    ...tmdbQueries.details('tv', stripEntry?.item.mediaId ?? 0),
-    enabled: stripEntry != null,
+  const resumeEntry = heroEntry(entries);
+  const resumeTitle = useQuery({
+    ...tmdbQueries.details(resumeEntry?.item.mediaType ?? 'tv', resumeEntry?.item.mediaId ?? 0),
+    enabled: resumeEntry != null,
   });
   // Decide the hero once the library is known, so it does not swap under
   // the viewer a moment after the page appears.
@@ -51,26 +52,28 @@ export function HomePage() {
     );
   }
 
-  const strip = stripEntry && stripShow.data ? { entry: stripEntry, show: stripShow.data } : null;
+  const resumed = resumeEntry && resumeTitle.data ? { entry: resumeEntry, title: resumeTitle.data } : null;
   const loading =
     !movies.data ||
     !shows.data ||
     libraryPending ||
-    (stripEntry != null && stripShow.isLoading) ||
-    (!strip && (featuredTitle === undefined || (featuredId != null && featured.isLoading)));
+    (resumeEntry != null && resumeTitle.isLoading) ||
+    (!resumed && (featuredTitle === undefined || (featuredId != null && featured.isLoading)));
   if (loading) return <HomeSkeleton />;
 
   return (
     <div className="min-h-dvh bg-background text-white" id="top">
-      {strip ? (
-        <EpisodeStripHero entry={strip.entry} show={strip.show} />
+      {resumed?.title.mediaType === 'tv' ? (
+        <EpisodeStripHero entry={resumed.entry} show={resumed.title} />
+      ) : resumed ? (
+        <FeaturedHero item={resumed.title} kind="Continue Watching" />
       ) : featured.data ? (
         <FeaturedHero item={featured.data} />
       ) : null}
 
       <div className="relative space-y-10 px-6 sm:px-10">
         <ServicesRow className="pt-4" />
-        <ContinueWatching className="pt-2" excludeKey={strip?.entry.item.key} />
+        <ContinueWatching className="pt-2" excludeKey={resumed?.entry.item.key} />
         <WatchLaterList />
         <MotionReveal>
           <section id="movies" className="scroll-mt-24">

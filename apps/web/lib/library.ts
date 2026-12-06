@@ -259,18 +259,16 @@ export function continueWatchingEntries(
     .slice(0, CONTINUE_WATCHING_LIMIT);
 }
 
-/** The show Home's hero plays: the highest show in Continue Watching with an
- *  episode out to play (the row's order, so a new episode leads, then the
- *  show watched last). A caught-up show waiting on its next episode gives
- *  way to the next one. Any card in the row qualifies: the row already
- *  skips accidental opens. */
-export function heroShowEntry(entries: ContinueWatchingEntry[]): ContinueWatchingEntry | undefined {
+/** What Home's hero plays: the highest card in Continue Watching with
+ *  something to play (the row's order, so a new episode leads, then the
+ *  title watched last), a movie part-watched or a show's episode. A
+ *  caught-up show waiting on its next episode gives way to the next card.
+ *  Any card in the row qualifies: the row already skips accidental opens. */
+export function heroEntry(entries: ContinueWatchingEntry[]): ContinueWatchingEntry | undefined {
   return entries.find(
     (entry) =>
-      entry.item.mediaType === 'tv' &&
       entry.kind !== 'waiting' &&
-      entry.season != null &&
-      entry.episode != null,
+      (entry.item.mediaType === 'movie' || (entry.season != null && entry.episode != null)),
   );
 }
 
