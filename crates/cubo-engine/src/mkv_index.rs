@@ -400,7 +400,20 @@ fn last_video_tick(bytes: &[u8], video_track: u64) -> Option<i64> {
 
 /// Reads the keyframe index. A file without Cues still returns duration and
 /// codec with an empty keyframe list; callers fall back to a time grid.
+///
+/// This deliberately stops at Cues: walking the tail clusters for `video_end`
+/// can pull megabytes from a cold swarm and must not block session startup.
 pub async fn read_index<S: ByteSource>(source: &S) -> Result<MkvIndex, String> {
+    read_index_inner(source, false).await
+}
+
+/// Finds where the video track's last frame ends by scanning the tail clusters.
+/// Kept out of session startup; useful for diagnostics and tests.
+pub async fn scan_video_end<S: ByteSource>(source: &S) -> Result<Option<f64>, String> {
+    Ok(read_index_inner(source, true).await?.video_end)
+}
+
+async fn read_index_inner<S: ByteSource>(source: &S, scan_tail: bool) -> Result<MkvIndex, String> {
     let file_len = source.len();
     let head = source.read_at(0, HEAD_READ.min(file_len)).await?;
     let Some((ebml, used)) = parse_header(&head, 0)? else {
@@ -495,24 +508,36 @@ pub async fn read_index<S: ByteSource>(source: &S) -> Result<MkvIndex, String> {
         .map(|(seconds, relative)| (seconds, segment_start + relative))
         .collect();
 
-    // Where the picture really ends: walk the clusters after the last cue.
+    let duration_seconds = metadata
+        .duration_ticks
+        .map(|ticks| ticks * scale)
+        .filter(|seconds| seconds.is_finite() && *seconds > 0.0);
+
+    // Where the picture really ends: walk the clusters after the last cue ONLY
+    // when explicitly requested OR when video keyframes stop well before the
+    // container's reported duration (> 20 s gap). Normal releases carry cues
+    // right up to the final GOP, so skipping the tail scan saves up to 24 MiB
+    // of cold-torrent reads on startup while still trimming audio-only tails.
+    let suspicious_tail_gap = match (duration_seconds, byte_map.last()) {
+        (Some(duration), Some(&(last_cue_time, _))) => duration - last_cue_time > 20.0,
+        _ => false,
+    };
     let mut video_end = None;
-    if let (Some(&(_, last_cluster)), Some(track)) = (byte_map.last(), metadata.video_track) {
-        let span = segment_end.saturating_sub(last_cluster);
-        if span > 0 && span <= MAX_TAIL_SCAN {
-            if let Ok(tail) = source.read_at(last_cluster, span).await {
-                if let Some(tick) = last_video_tick(&tail, track) {
-                    let frame = metadata.video_frame_ns.map_or(0.0, |ns| ns as f64 / 1e9);
-                    video_end = Some(tick as f64 * scale + frame);
+    if scan_tail || suspicious_tail_gap {
+        if let (Some(&(_, last_cluster)), Some(track)) = (byte_map.last(), metadata.video_track) {
+            let span = segment_end.saturating_sub(last_cluster);
+            if span > 0 && span <= MAX_TAIL_SCAN {
+                if let Ok(tail) = source.read_at(last_cluster, span).await {
+                    if let Some(tick) = last_video_tick(&tail, track) {
+                        let frame = metadata.video_frame_ns.map_or(0.0, |ns| ns as f64 / 1e9);
+                        video_end = Some(tick as f64 * scale + frame);
+                    }
                 }
             }
         }
     }
     Ok(MkvIndex {
-        duration_seconds: metadata
-            .duration_ticks
-            .map(|ticks| ticks * scale)
-            .filter(|seconds| seconds.is_finite() && *seconds > 0.0),
+        duration_seconds,
         video_codec_id: metadata.video_codec_id,
         keyframes,
         byte_map,
@@ -615,7 +640,8 @@ mod tests {
     }
 
     /// Picture stops at 4.04 s while the container claims 120.5 s (the
-    /// audio track runs on): the index reports where the picture ends.
+    /// audio track runs on). Startup indexing does not pay for the tail scan;
+    /// the explicit scan finds where the picture ends.
     #[tokio::test]
     async fn finds_where_the_picture_ends() {
         let info = element(
@@ -657,8 +683,10 @@ mod tests {
         let bytes = [element(EBML_HEADER, &uint(0x4282, 0)), element(SEGMENT, &body)].concat();
         let index = read_index(&SliceSource(&bytes)).await.unwrap();
         assert_eq!(index.duration_seconds, Some(120.5));
-        let end = index.video_end.expect("video end");
+        let end = index.video_end.expect("video end detected on >20s cue gap");
         assert!((end - 4.04).abs() < 1e-9, "{end}");
+        let scanned = scan_video_end(&SliceSource(&bytes)).await.unwrap().expect("video end");
+        assert!((scanned - 4.04).abs() < 1e-9, "{scanned}");
     }
 
     #[tokio::test]
@@ -691,8 +719,10 @@ mod tests {
     async fn mkv_tail_video_end() {
         let path = std::path::PathBuf::from(std::env::var("CUBO_MKV_TAIL").expect("CUBO_MKV_TAIL"));
         let len = std::fs::metadata(&path).unwrap().len();
-        let index = read_index(&FileSource(path, len)).await.unwrap();
-        eprintln!("duration={:?} video_end={:?} cues={}", index.duration_seconds, index.video_end, index.keyframes.len());
+        let source = FileSource(path, len);
+        let index = read_index(&source).await.unwrap();
+        let video_end = scan_video_end(&source).await.unwrap();
+        eprintln!("duration={:?} video_end={:?} cues={}", index.duration_seconds, video_end, index.keyframes.len());
     }
 
     /// Checks the parser against an ffmpeg-written file when one is supplied:

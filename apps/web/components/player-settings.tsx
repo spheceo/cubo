@@ -14,12 +14,13 @@ import {
   SECTION_KINDS,
   type SectionKind,
 } from '@/lib/section-prefs';
-import type { PlayerSubtitle } from './video-player';
+import type { PlayerSubtitle, SubtitleSyncState } from './video-player';
 
 type Panel =
   | 'root'
   | 'audio'
   | 'subtitles'
+  | 'sync'
   | 'language'
   | 'size'
   | 'color'
@@ -36,6 +37,17 @@ const SIZES: { value: CaptionSize; label: string }[] = [
   { value: 'large', label: 'Large' },
 ];
 
+const SYNC_STEPS = [-0.5, -0.1, 0.1, 0.5] as const;
+
+function formatSubtitleOffset(seconds: number): string {
+  const rounded = Math.round(seconds * 100) / 100;
+  const magnitude = Math.abs(rounded);
+  const value = Number.isInteger(magnitude)
+    ? magnitude.toFixed(1)
+    : magnitude.toFixed(2).replace(/0$/, '');
+  return `${rounded < 0 ? '-' : rounded > 0 ? '+' : ''}${value}s`;
+}
+
 /** Compact menu anchored above the gear. Root lists sections; everything
  *  caption-related lives INSIDE the Subtitles section — language, size, and
  *  color each get their own pane, keeping the root clean for new settings. */
@@ -43,6 +55,10 @@ export function PlayerSettings({
   subtitles,
   activeSubtitleId,
   onPickSubtitle,
+  subtitleOffset = 0,
+  onSubtitleOffsetChange,
+  subtitleSyncState = 'idle',
+  onResyncSubtitles,
   captionSize,
   onPickCaptionSize,
   captionColor,
@@ -64,6 +80,10 @@ export function PlayerSettings({
   subtitles: PlayerSubtitle[];
   activeSubtitleId: string | null;
   onPickSubtitle: (id: string | null) => void;
+  subtitleOffset?: number;
+  onSubtitleOffsetChange?: (offset: number) => void;
+  subtitleSyncState?: SubtitleSyncState;
+  onResyncSubtitles?: () => void;
   captionSize: CaptionSize;
   onPickCaptionSize: (size: CaptionSize) => void;
   captionColor: CaptionColor;
@@ -111,6 +131,25 @@ export function PlayerSettings({
     SECTION_COLOR_OPTIONS.find((option) => option.value === hex)?.label ?? 'Custom';
   const coloringEntry =
     SECTION_KINDS.find((entry) => entry.kind === coloring) ?? SECTION_KINDS[0];
+  const syncSummary =
+    subtitleSyncState === 'syncing'
+      ? 'Syncing…'
+      : Math.abs(subtitleOffset) >= 0.05
+        ? formatSubtitleOffset(subtitleOffset)
+        : subtitleSyncState === 'synced'
+          ? 'Auto'
+          : '0.0s';
+  const syncStatus =
+    subtitleSyncState === 'syncing'
+      ? 'Syncing to audio…'
+      : subtitleSyncState === 'synced'
+        ? 'Auto-synced'
+        : subtitleSyncState === 'failed'
+          ? 'Auto-sync failed'
+          : 'Manual';
+  const nudgeSubtitleOffset = (delta: number) => {
+    onSubtitleOffsetChange?.(Math.round((subtitleOffset + delta) * 100) / 100);
+  };
 
   if (panel === 'subtitles') {
     return (
@@ -122,6 +161,9 @@ export function PlayerSettings({
         <PaneHeader label="Subtitles" onBack={() => setPanel('root')} />
         <div className="border-t border-white/8">
           <SubRow label="Language" value={active?.label ?? 'Off'} onClick={() => setPanel('language')} />
+          {onSubtitleOffsetChange ? (
+            <SubRow label="Sync" value={syncSummary} onClick={() => setPanel('sync')} />
+          ) : null}
           <SubRow label="Size" value={sizeLabel} onClick={() => setPanel('size')} />
           <SubRow
             label="Color"
@@ -206,6 +248,49 @@ export function PlayerSettings({
                 onClick={() => onPickSectionColor?.(coloring, option.value)}
               />
             ))}
+          </div>
+        </>
+      ) : panel === 'sync' ? (
+        <>
+          <PaneHeader label="Subtitle sync" onBack={() => setPanel('subtitles')} />
+          <div className="border-t border-white/8 px-3.5 py-3">
+            <div className="flex items-baseline justify-between gap-3">
+              <span className="text-sm text-white/45">Current offset</span>
+              <span className="text-sm font-medium text-white">
+                {formatSubtitleOffset(subtitleOffset)}
+              </span>
+            </div>
+            <p className="mt-1 text-xs text-white/45">{syncStatus}</p>
+          </div>
+          <div className="grid grid-cols-4 gap-1.5 border-t border-white/8 px-3 py-2.5">
+            {SYNC_STEPS.map((step) => (
+              <button
+                key={step}
+                type="button"
+                onClick={() => nudgeSubtitleOffset(step)}
+                className="cursor-pointer rounded-md bg-white/8 px-1 py-1.5 text-xs font-medium text-white transition-colors hover:bg-white/10"
+              >
+                {formatSubtitleOffset(step)}
+              </button>
+            ))}
+          </div>
+          <div className="border-t border-white/8">
+            <button
+              type="button"
+              onClick={() => onSubtitleOffsetChange?.(0)}
+              className="w-full cursor-pointer px-3.5 py-2.5 text-left text-sm text-white transition-colors hover:bg-white/8"
+            >
+              Reset
+            </button>
+            {onResyncSubtitles ? (
+              <button
+                type="button"
+                onClick={onResyncSubtitles}
+                className="w-full cursor-pointer border-t border-white/8 px-3.5 py-2.5 text-left text-sm text-white transition-colors hover:bg-white/8"
+              >
+                Auto-sync now
+              </button>
+            ) : null}
           </div>
         </>
       ) : panel === 'audio' ? (

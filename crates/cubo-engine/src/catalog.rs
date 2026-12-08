@@ -89,11 +89,7 @@ async fn subtitles(client: &Client, path: &str, query: &str) -> Response {
     if !subtitles_allowed(path) {
         return json_error(StatusCode::NOT_FOUND, "Unknown subtitle endpoint");
     }
-    let url = if query.is_empty() {
-        format!("{SUBTITLES_BASE}/{path}")
-    } else {
-        format!("{SUBTITLES_BASE}/{path}?{query}")
-    };
+    let url = build_opensubtitles_url(path, query);
     forward_json(client, &url, Duration::from_secs(20), 21_600).await
 }
 
@@ -192,6 +188,42 @@ fn query_params(query: &str) -> std::collections::HashMap<String, String> {
     url.query_pairs()
         .into_owned()
         .collect()
+}
+
+fn build_opensubtitles_url(path: &str, query: &str) -> String {
+    let params = query_params(query);
+    let mut hints = Vec::new();
+    if let Some(hash) = params.get("videoHash").filter(|hash| {
+        hash.len() == 16 && hash.chars().all(|ch| ch.is_ascii_hexdigit())
+    }) {
+        hints.push(format!("videoHash={}", hash.to_ascii_lowercase()));
+    }
+    if let Some(size) = params.get("videoSize").filter(|size| is_digits(size)) {
+        hints.push(format!("videoSize={size}"));
+    }
+    if let Some(filename) = params.get("filename").filter(|filename| {
+        !filename.is_empty()
+            && filename.chars().count() <= 240
+            && !filename.contains('/')
+            && !filename.contains('\\')
+            && !filename.contains("..")
+            && !filename.chars().any(char::is_control)
+    }) {
+        hints.push(format!("filename={}", urlencoding::encode(filename)));
+    }
+    if !hints.is_empty() {
+        if let Some(base) = path.strip_suffix(".json") {
+            let mut parts = base.split('/');
+            let simple_path = parts.next() == Some("subtitles")
+                && parts.next().is_some_and(|part| !part.is_empty())
+                && parts.next().is_some_and(|part| !part.is_empty())
+                && parts.next().is_none();
+            if simple_path {
+                return format!("{SUBTITLES_BASE}/{base}/{}.json", hints.join("&"));
+            }
+        }
+    }
+    format!("{SUBTITLES_BASE}/{path}")
 }
 
 fn json_cache_policy(status: StatusCode, cache_seconds: u32) -> String {
@@ -372,8 +404,8 @@ fn srt_commas_to_dots(source: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        decode_subtitle_bytes, imdb_id, srt_commas_to_dots, tmdb_allowed, to_web_vtt,
-        torrentio_allowed,
+        build_opensubtitles_url, decode_subtitle_bytes, imdb_id, srt_commas_to_dots, tmdb_allowed,
+        to_web_vtt, torrentio_allowed,
     };
 
     #[test]
@@ -382,6 +414,104 @@ mod tests {
         assert_eq!(params["query"], "The Matrix");
         assert_eq!(params["literal"], "a+b");
         assert_eq!(params["unicode"], "café");
+    }
+
+    #[test]
+    fn opensubtitles_hints_move_into_the_path_in_order() {
+        let url = build_opensubtitles_url(
+            "subtitles/series/tt0944947:1:2.json",
+            "filename=My+Movie+%5BEN%5D.mkv&videoSize=123456789&videoHash=ABCDEF0123456789",
+        );
+        assert_eq!(
+            url,
+            "https://opensubtitles-v3.strem.io/subtitles/series/tt0944947:1:2/videoHash=abcdef0123456789&videoSize=123456789&filename=My%20Movie%20%5BEN%5D.mkv.json"
+        );
+    }
+
+    #[test]
+    fn opensubtitles_accepts_any_subset_of_valid_hints() {
+        assert_eq!(
+            build_opensubtitles_url("subtitles/movie/tt0137523.json", "videoHash=abcdef0123456789"),
+            "https://opensubtitles-v3.strem.io/subtitles/movie/tt0137523/videoHash=abcdef0123456789.json"
+        );
+        assert_eq!(
+            build_opensubtitles_url("subtitles/movie/tt0137523.json", "videoSize=42"),
+            "https://opensubtitles-v3.strem.io/subtitles/movie/tt0137523/videoSize=42.json"
+        );
+        assert_eq!(
+            build_opensubtitles_url("subtitles/movie/tt0137523.json", "filename=release.mkv"),
+            "https://opensubtitles-v3.strem.io/subtitles/movie/tt0137523/filename=release.mkv.json"
+        );
+        assert_eq!(
+            build_opensubtitles_url("subtitles/movie/tt0137523.json", "filename=caf%C3%A9+release.mkv"),
+            "https://opensubtitles-v3.strem.io/subtitles/movie/tt0137523/filename=caf%C3%A9%20release.mkv.json"
+        );
+    }
+
+    #[test]
+    fn opensubtitles_invalid_hash_and_size_are_ignored() {
+        for query in [
+            "videoHash=abcdef012345678&videoSize=123",
+            "videoHash=abcdef012345678x&videoSize=123",
+            "videoHash=&videoSize=123",
+        ] {
+            assert_eq!(
+                build_opensubtitles_url("subtitles/movie/tt0137523.json", query),
+                "https://opensubtitles-v3.strem.io/subtitles/movie/tt0137523/videoSize=123.json",
+                "{query}"
+            );
+        }
+        for query in ["videoSize=&videoHash=abcdef0123456789", "videoSize=12a3&videoHash=abcdef0123456789"] {
+            assert_eq!(
+                build_opensubtitles_url("subtitles/movie/tt0137523.json", query),
+                "https://opensubtitles-v3.strem.io/subtitles/movie/tt0137523/videoHash=abcdef0123456789.json",
+                "{query}"
+            );
+        }
+    }
+
+    #[test]
+    fn opensubtitles_unsafe_filenames_are_ignored() {
+        for filename in [
+            "a/b.mkv",
+            "a%5Cb.mkv",
+            "..%2Fsecret.mkv",
+            "line%0Abreak.mkv",
+        ] {
+            let query = format!("videoSize=123&filename={filename}");
+            assert_eq!(
+                build_opensubtitles_url("subtitles/movie/tt0137523.json", &query),
+                "https://opensubtitles-v3.strem.io/subtitles/movie/tt0137523/videoSize=123.json",
+                "{query}"
+            );
+        }
+        let long = "a".repeat(241);
+        let query = format!("videoSize=123&filename={long}");
+        assert_eq!(
+            build_opensubtitles_url("subtitles/movie/tt0137523.json", &query),
+            "https://opensubtitles-v3.strem.io/subtitles/movie/tt0137523/videoSize=123.json"
+        );
+    }
+
+    #[test]
+    fn opensubtitles_does_not_rewrite_paths_that_already_have_hints() {
+        let query = "videoHash=abcdef0123456789";
+        assert_eq!(
+            build_opensubtitles_url("subtitles/movie/tt0137523/videoSize=123.json", query),
+            "https://opensubtitles-v3.strem.io/subtitles/movie/tt0137523/videoSize=123.json"
+        );
+    }
+
+    #[test]
+    fn opensubtitles_without_valid_hints_drops_unknown_query_params() {
+        assert_eq!(
+            build_opensubtitles_url("subtitles/movie/tt0137523.json", "videoHash=nothex&lang=eng"),
+            "https://opensubtitles-v3.strem.io/subtitles/movie/tt0137523.json"
+        );
+        assert_eq!(
+            build_opensubtitles_url("subtitles/movie/tt0137523.json", ""),
+            "https://opensubtitles-v3.strem.io/subtitles/movie/tt0137523.json"
+        );
     }
 
     #[test]

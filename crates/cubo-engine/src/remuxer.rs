@@ -226,6 +226,80 @@ impl Remuxer {
         &self.plan
     }
 
+    pub fn ffmpeg_path(&self) -> &std::path::Path {
+        &self.input.ffmpeg
+    }
+
+    /// Returns `(init_bytes, consecutive_segment_paths, fallback_start_seconds, origin_seconds)`
+    /// for already-converted segments covering up to `max_seconds` around `center_seconds`.
+    /// Never triggers torrent reads or ffmpeg conversion.
+    pub fn ready_audio_window(
+        &self,
+        center_seconds: f64,
+        max_seconds: f64,
+    ) -> Option<(Bytes, Vec<PathBuf>, f64, f64)> {
+        let state = self.state.lock().unwrap();
+        let init = state.init.clone()?;
+        let ready: Vec<usize> = state.segments.keys().copied().collect();
+        if ready.is_empty() {
+            return None;
+        }
+
+        let center_seconds = center_seconds.max(0.0);
+        let center_idx = self.plan.index_at(center_seconds);
+        let mut runs: Vec<(usize, usize)> = Vec::new();
+        let mut run_start = ready[0];
+        let mut previous = ready[0];
+        for &index in &ready[1..] {
+            if index != previous + 1 {
+                runs.push((run_start, previous));
+                run_start = index;
+            }
+            previous = index;
+        }
+        runs.push((run_start, previous));
+
+        let run_for = |index: usize| {
+            runs.iter()
+                .copied()
+                .find(|&(start, end)| index >= start && index <= end)
+        };
+        let (run_start, run_end, anchor) = if let Some((start, end)) = run_for(center_idx) {
+            (start, end, center_idx)
+        } else {
+            let nearest = ready
+                .iter()
+                .copied()
+                .min_by_key(|index| index.abs_diff(center_idx))?;
+            let (start, end) = run_for(nearest)?;
+            (start, end, nearest)
+        };
+
+        // Include about twenty seconds of context before the requested center,
+        // bounded by the contiguous run that is already on disk.
+        let backward_cutoff = center_seconds - 20.0;
+        let mut first = anchor;
+        while first > run_start && self.plan.start(first) > backward_cutoff {
+            first -= 1;
+        }
+
+        let mut paths = Vec::new();
+        let mut total_seconds = 0.0;
+        let mut index = first;
+        while index <= run_end {
+            total_seconds += (self.plan.end(index) - self.plan.start(index)).max(0.0);
+            paths.push(self.segment_path(index));
+            if total_seconds >= max_seconds {
+                break;
+            }
+            index += 1;
+        }
+        if total_seconds < 12.0 {
+            return None;
+        }
+        Some((init, paths, self.plan.start(first), self.input.origin))
+    }
+
     fn bump(&self) {
         self.version.send_modify(|value| *value = value.wrapping_add(1));
     }
@@ -720,6 +794,56 @@ mod tests {
     use super::*;
     use crate::mkv_index::{read_index, SliceSource};
     use crate::test_support::{ffmpeg, fixture_mkv, fragment_times, FixtureSpec};
+
+    fn window_test_remuxer(dir: PathBuf) -> Arc<Remuxer> {
+        Remuxer::new(
+            RemuxInput {
+                ffmpeg: PathBuf::from("ffmpeg"),
+                url: "http://localhost/video".into(),
+                audio_stream_index: None,
+                audio_copy: false,
+                hevc: false,
+                transcode: None,
+                origin: 1.25,
+            },
+            SegmentPlan::grid(120.0),
+            dir,
+        )
+    }
+
+    #[test]
+    fn ready_audio_window_collects_twenty_seconds_before_center() {
+        let dir = std::env::temp_dir().join("cubo-ready-window-test");
+        let remuxer = window_test_remuxer(dir.clone());
+        {
+            let mut state = remuxer.state.lock().unwrap();
+            state.init = Some(Bytes::from_static(b"init"));
+            for index in 2..=10 {
+                state.segments.insert(index, 1);
+            }
+        }
+        let (init, paths, fallback_start, origin) = remuxer.ready_audio_window(65.0, 60.0).unwrap();
+        assert_eq!(init, Bytes::from_static(b"init"));
+        assert_eq!(paths, (4..=9).map(|index| dir.join(format!("{index}.m4s"))).collect::<Vec<_>>());
+        assert_eq!(fallback_start, 40.0);
+        assert_eq!(origin, 1.25);
+    }
+
+    #[test]
+    fn ready_audio_window_never_crosses_a_missing_segment() {
+        let dir = std::env::temp_dir().join("cubo-ready-window-gap-test");
+        let remuxer = window_test_remuxer(dir.clone());
+        {
+            let mut state = remuxer.state.lock().unwrap();
+            state.init = Some(Bytes::from_static(b"init"));
+            state.segments.insert(4, 1);
+            state.segments.insert(5, 1);
+            state.segments.insert(7, 1);
+        }
+        let (_, paths, fallback_start, _) = remuxer.ready_audio_window(50.0, 90.0).unwrap();
+        assert_eq!(paths, (4..=5).map(|index| dir.join(format!("{index}.m4s"))).collect::<Vec<_>>());
+        assert_eq!(fallback_start, 40.0);
+    }
 
     #[test]
     fn re_encode_bitrate_follows_the_source_within_its_height_range() {

@@ -390,6 +390,8 @@ const DEFAULT_TRACKERS = [
   'udp://tracker.torrent.eu.org:451/announce',
   'udp://exodus.desync.com:6969/announce',
   'udp://open.stealth.si:80/announce',
+  'https://tracker.tamersunion.org:443/announce',
+  'http://tracker.opentrackr.org:1337/announce',
 ];
 
 export function buildMagnet(stream: Stream): string {
@@ -570,6 +572,7 @@ export interface PlaybackSessionStatus {
   error?: { code: string; message: string };
   mode?: 'direct' | 'hls';
   durationSeconds?: number;
+  videoFps?: number;
   torrentId?: number;
   infoHash?: string;
   fileIndex?: number;
@@ -669,6 +672,54 @@ export function prefetchSource(
   }).catch(() => undefined);
 }
 
+export interface PreviewClipSource {
+  magnet: string;
+  fileIndex?: number | null;
+}
+
+export interface PreviewClipResult {
+  url: string;
+  cached: boolean;
+  durationSeconds?: number;
+}
+
+export async function requestPreviewClip(
+  engine: LocalEngineConnection,
+  payload: {
+    cacheKey: string;
+    mediaKey?: string;
+    title?: string;
+    fraction: number;
+    background?: boolean;
+    sources: PreviewClipSource[];
+  },
+  signal?: AbortSignal,
+): Promise<PreviewClipResult | null> {
+  try {
+    const response = await engineFetch(engine, '/v1/preview', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal,
+    });
+    if (response.status !== 200) return null;
+    const data = (await response.json()) as {
+      clipUrl?: string;
+      cached?: boolean;
+      durationSeconds?: number;
+    };
+    const clipUrl = data.clipUrl;
+    if (!clipUrl) return null;
+    return {
+      url: `${engine.baseUrl}${clipUrl}${clipUrl.includes('?') ? '&' : '?'}token=${encodeURIComponent(engine.token)}`,
+      cached: Boolean(data.cached),
+      durationSeconds: data.durationSeconds,
+    };
+  } catch {
+    return null;
+  }
+}
+
 export async function getSession(
   engine: LocalEngineConnection,
   id: string,
@@ -690,6 +741,7 @@ export async function waitForSession(
     onStatus,
   }: { signal?: AbortSignal; onStatus?: (status: PlaybackSessionStatus) => void } = {},
 ): Promise<PlaybackSessionStatus> {
+  let attempts = 0;
   for (;;) {
     signal?.throwIfAborted();
     const status = await getSession(engine, id, signal);
@@ -700,7 +752,8 @@ export async function waitForSession(
       if (status.error?.code === 'disk_full') throw new InsufficientStorageError(message);
       throw new SessionFailedError(status.error?.code ?? 'failed', message);
     }
-    await delayUnthrottled(250, signal);
+    await delayUnthrottled(attempts < 30 ? 100 : 250, signal);
+    attempts += 1;
   }
 }
 
@@ -728,6 +781,47 @@ export async function heartbeatSession(
         Array.isArray(range) && Number.isFinite(range[0]) && Number.isFinite(range[1]),
     )
     .map(([start, end]) => ({ start, end }));
+}
+
+export interface SubtitleSyncCandidate {
+  id: string;
+  cues: { start: number; end: number; nonSpeech?: boolean }[];
+}
+
+export interface SubtitleSyncResult {
+  trackId: string;
+  offsetSeconds: number;
+  confidence: number;
+  audioStartSeconds: number;
+  audioDurationSeconds: number;
+}
+
+export async function syncSessionSubtitles(
+  engine: LocalEngineConnection,
+  sessionId: string,
+  payload: {
+    positionSeconds: number;
+    maxOffsetSeconds?: number;
+    candidates: SubtitleSyncCandidate[];
+  },
+  signal?: AbortSignal,
+): Promise<SubtitleSyncResult | null> {
+  try {
+    const response = await engineFetch(
+      engine,
+      `/v1/sessions/${encodeURIComponent(sessionId)}/subtitle-sync`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+        signal,
+      },
+    );
+    if (response.status !== 200) return null;
+    return (await response.json()) as SubtitleSyncResult;
+  } catch {
+    return null;
+  }
 }
 
 export function closeSession(engine: LocalEngineConnection, id: string): void {

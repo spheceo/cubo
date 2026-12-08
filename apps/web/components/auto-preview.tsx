@@ -1,103 +1,98 @@
-import { type MediaDetails } from '@cubo/core';
+import type { MediaDetails, Stream } from '@cubo/core';
 import { useGSAP } from '@gsap/react';
 import { IoVolumeHigh, IoVolumeMute } from 'react-icons/io5';
 import { gsap } from 'gsap';
 import { useEffect, useRef, useState } from 'react';
-import { queryClient, streamQueries } from '@/lib/queries';
 import {
   buildMagnet,
   closeSession,
   createSession,
+  requestPreviewClip,
   sessionMediaUrl,
   shipClientLog,
   waitForSession,
   type LocalEngineConnection,
+  type PlaybackSessionStatus,
 } from '@/lib/local-engine';
 import { previewStart } from '@/lib/preview-start';
-import { rankPreviewStreams } from '@/lib/stream-select';
+import {
+  loadDailyChoice,
+  resolveDailyPreview,
+  saveDailyChoice,
+  todayStamp,
+} from '@/lib/preview-clip';
+import { rankFastPreviewStreams, rankPreviewStreams } from '@/lib/stream-select';
+import { fetchStreams } from '@/lib/stream-cache';
 import { onCacheClear } from '@/lib/cache-events';
 import { useCore } from './core-provider';
 
 const PREVIEW_SECONDS = 40;
 const PREPARE_DELAY_MS = 0;
 
-/** Preview randomness is stable for the day: the first visit picks a spot
- *  (and an episode, for shows), every later visit that day reuses it, and
- *  the choice is dropped at midnight so tomorrow feels fresh again. */
-interface DailyPreviewChoice {
-  day: string;
-  season?: number;
-  episode?: number;
-  /** Position of the chosen start within the eligible span, 0..1. */
-  fraction: number;
+interface RacedPreviewSession {
+  source: Stream;
+  status: PlaybackSessionStatus;
 }
 
-function todayStamp(): string {
-  return new Date().toISOString().slice(0, 10);
-}
+/** Starts the legacy direct-play fallbacks together and keeps the first one
+ *  Core can serve directly. The loser is closed immediately so it neither
+ *  downloads nor holds cache protection after the winner appears. */
+async function racePreviewSessions(
+  connection: LocalEngineConnection,
+  sources: Stream[],
+  mediaKey: string,
+  title: string,
+  signal: AbortSignal,
+): Promise<RacedPreviewSession | null> {
+  if (sources.length === 0) return null;
 
-const PREVIEW_CHOICE_KEY = 'cubo.preview.v1';
+  const raceAbort = new AbortController();
+  const cancelRace = () => raceAbort.abort();
+  if (signal.aborted) raceAbort.abort();
+  signal.addEventListener('abort', cancelRace, { once: true });
 
-function loadDailyChoice(key: string): DailyPreviewChoice | null {
-  try {
-    const all = JSON.parse(window.localStorage.getItem(PREVIEW_CHOICE_KEY) ?? '{}') as Record<
-      string,
-      DailyPreviewChoice
-    >;
-    const entry = all[key];
-    if (!entry || entry.day !== todayStamp()) return null;
-    if (typeof entry.fraction !== 'number' || Number.isNaN(entry.fraction)) return null;
-    return entry;
-  } catch {
-    return null;
-  }
-}
-
-function saveDailyChoice(key: string, choice: DailyPreviewChoice): void {
-  try {
-    const all = JSON.parse(window.localStorage.getItem(PREVIEW_CHOICE_KEY) ?? '{}') as Record<
-      string,
-      DailyPreviewChoice
-    >;
-    // Drop stale days so the map cannot grow forever.
-    const today = todayStamp();
-    for (const existing of Object.keys(all)) {
-      if (all[existing].day !== today) delete all[existing];
-    }
-    all[key] = choice;
-    window.localStorage.setItem(PREVIEW_CHOICE_KEY, JSON.stringify(all));
-  } catch {
-    // Persistence is best-effort; randomize again next time instead.
-  }
-}
-
-function choosePreviewEpisode(
-  item: MediaDetails,
-  key: string,
-): { season: number; episode: number } | null {
-  const eligibleSeasons = item.seasons.filter((season) => season.episodeCount > 1);
-  if (eligibleSeasons.length === 0) return null;
-
-  // Reuse today's episode when one was already picked; otherwise roll for a
-  // new one and remember it until midnight.
-  const saved = loadDailyChoice(key);
-  if (saved?.season != null && saved.episode != null) {
-    const known = eligibleSeasons.find((season) => season.seasonNumber === saved.season);
-    if (known && saved.episode >= 1 && saved.episode <= known.episodeCount) {
-      return { season: saved.season, episode: saved.episode };
-    }
-  }
-
-  const season = eligibleSeasons[Math.floor(Math.random() * eligibleSeasons.length)];
-  const firstHalfEnd = Math.min(
-    season.episodeCount - 1,
-    Math.max(1, Math.ceil(season.episodeCount / 2)),
-  );
-
-  return {
-    season: season.seasonNumber,
-    episode: 1 + Math.floor(Math.random() * firstHalfEnd),
+  const racers = sources.map((source) => ({ source, id: null as string | null }));
+  const closed = new Set<string>();
+  const closeRacer = (id: string | null) => {
+    if (!id || closed.has(id)) return;
+    closed.add(id);
+    closeSession(connection, id);
   };
+
+  try {
+    const attempts = racers.map(async (racer) => {
+      try {
+        const created = await createSession(connection, {
+          magnet: buildMagnet(racer.source),
+          mediaKey,
+          title,
+          fileIndex: racer.source.fileIdx ?? null,
+          hevc: false,
+        });
+        racer.id = created.id;
+        raceAbort.signal.throwIfAborted();
+        const ready = await waitForSession(connection, created.id, { signal: raceAbort.signal });
+        if (ready.mode !== 'direct') throw new Error('Preview source was not direct-playable');
+        return { source: racer.source, status: ready };
+      } catch (error) {
+        closeRacer(racer.id);
+        throw error;
+      }
+    });
+
+    const winner = await Promise.any(attempts);
+    raceAbort.abort();
+    for (const racer of racers) {
+      if (racer.id !== winner.status.id) closeRacer(racer.id);
+    }
+    return winner;
+  } catch {
+    raceAbort.abort();
+    for (const racer of racers) closeRacer(racer.id);
+    return null;
+  } finally {
+    signal.removeEventListener('abort', cancelRace);
+  }
 }
 
 export function AutoPreview({
@@ -117,6 +112,7 @@ export function AutoPreview({
   itemRef.current = item;
   const videoRef = useRef<HTMLVideoElement>(null);
   const startedRef = useRef(false);
+  const clipModeRef = useRef(false);
   /** Episode picked for today's preview, persisted alongside the position. */
   const previewEpisodeRef = useRef<{ season?: number; episode?: number } | null>(null);
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
@@ -134,6 +130,7 @@ export function AutoPreview({
     setPreviewActive(false);
     setMuted(true);
     startedRef.current = false;
+    clipModeRef.current = false;
     previewEpisodeRef.current = null;
 
     const item = itemRef.current;
@@ -159,57 +156,83 @@ export function AutoPreview({
 
     async function preparePreview() {
       try {
-        const choiceKey = `${item.mediaType}:${item.id}`;
-        const target = item.mediaType === 'tv' ? choosePreviewEpisode(item, choiceKey) : null;
-        if (item.mediaType === 'tv' && !target) return;
-        previewEpisodeRef.current = target ?? null;
+        const plan = resolveDailyPreview(item);
+        if (!plan) return;
+        const { target, fraction, mediaKey, cacheKey } = plan;
+        previewEpisodeRef.current = target;
 
         const [connection, streams] = await Promise.all([
           connect(),
-          queryClient.fetchQuery(
-            streamQueries.streams(
-              item.mediaType,
-              item.imdbId as string,
-              target?.season,
-              target?.episode,
-            ),
+          fetchStreams(
+            item.mediaType,
+            item.imdbId as string,
+            target?.season,
+            target?.episode,
           ),
         ]);
         previewCore = connection.baseUrl;
-        const source = rankPreviewStreams(
+        if (cancelled) return;
+
+        const episodeHint = target ? { season: target.season, episode: target.episode } : null;
+        const fastCandidates = rankFastPreviewStreams(
           streams,
           item.originalLanguage,
-          target ? { season: target.season, episode: target.episode } : null,
-        )[0];
-        if (!source || cancelled) return;
+          episodeHint,
+        ).slice(0, 2);
 
-        const mediaKey = target ? `${choiceKey}:${target.season}:${target.episode}` : choiceKey;
-        const created = await createSession(connection, {
-          magnet: buildMagnet(source),
+        if (fastCandidates.length > 0) {
+          const clip = await requestPreviewClip(
+            connection,
+            {
+              cacheKey,
+              mediaKey,
+              title: item.title,
+              fraction,
+              sources: fastCandidates.map((source) => ({
+                magnet: buildMagnet(source),
+                fileIndex: source.fileIdx ?? null,
+              })),
+            },
+            abort.signal,
+          );
+          if (cancelled) return;
+          if (clip) {
+            clipModeRef.current = true;
+            shipClientLog(connection, 'info', 'preview_clip_ready', {
+              media_key: mediaKey,
+              cached: clip.cached,
+            });
+            setPreviewUrl(clip.url);
+            return;
+          }
+        }
+
+        const fallbackSources = rankPreviewStreams(
+          streams,
+          item.originalLanguage,
+          episodeHint,
+        ).slice(0, 2);
+        const winner = await racePreviewSessions(
+          connection,
+          fallbackSources,
           mediaKey,
-          title: item.title,
-          fileIndex: source.fileIdx ?? null,
-          hevc: false,
-        });
-        previewSession = { connection, id: created.id };
+          item.title,
+          abort.signal,
+        );
+        if (!winner) return;
         if (cancelled) {
-          releaseSession();
+          closeSession(connection, winner.status.id);
           return;
         }
-        const ready = await waitForSession(connection, created.id, { signal: abort.signal });
-        // Previews use native direct play; Core-owned HLS sessions are for the
-        // full player, where hls.js handles the playlist and conversion pace.
-        if (cancelled || ready.mode !== 'direct') {
-          releaseSession();
-          return;
-        }
+        previewSession = { connection, id: winner.status.id };
+        clipModeRef.current = false;
         shipClientLog(connection, 'info', 'preview_source_selected', {
           media_key: mediaKey,
-          source_title: source.title,
-          filename: ready.fileName,
-          session: ready.id,
+          source_title: winner.source.title,
+          filename: winner.status.fileName,
+          session: winner.status.id,
         });
-        setPreviewUrl(sessionMediaUrl(connection, ready));
+        setPreviewUrl(sessionMediaUrl(connection, winner.status));
       } catch {
         releaseSession();
         // Artwork remains the complete fallback when Core or a preview source is unavailable.
@@ -220,6 +243,7 @@ export function AutoPreview({
     return () => {
       unsubscribe();
       cancelled = true;
+      clipModeRef.current = false;
       // Stop the readiness polling immediately — hovering across several
       // titles would otherwise stack concurrent 500 ms poll loops.
       abort.abort();
@@ -235,6 +259,10 @@ export function AutoPreview({
       const video = videoRef.current;
       if (!video || !previewActive) return;
 
+      const fadeDelay =
+        clipModeRef.current && Number.isFinite(video.duration) && video.duration > 4
+          ? Math.min(PREVIEW_SECONDS, Math.max(4, video.duration - 2.6))
+          : PREVIEW_SECONDS;
       const timeline = gsap.timeline();
       timeline
         .to(video, { autoAlpha: 1, duration: 0.35, ease: 'power2.out' })
@@ -242,7 +270,7 @@ export function AutoPreview({
           autoAlpha: 0,
           duration: 2.2,
           ease: 'power2.inOut',
-          delay: PREVIEW_SECONDS,
+          delay: fadeDelay,
           onStart: () => {
             // Ride the audio down with the picture instead of a hard cut.
             gsap.killTweensOf(video, 'volume');
@@ -272,6 +300,7 @@ export function AutoPreview({
 
   function positionPreview() {
     disableTextTracks();
+    if (clipModeRef.current) return;
     const video = videoRef.current;
     if (!video || startedRef.current || !Number.isFinite(video.duration) || video.duration <= 0) return;
 

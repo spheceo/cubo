@@ -84,6 +84,7 @@ export interface SubtitleTrack {
   release?: string;
   /** The provider matched the track to the playing file's hash. */
   hashMatch?: boolean;
+  fps?: number;
 }
 
 export interface LibraryItem {
@@ -388,6 +389,7 @@ type SubtitleRaw = {
   m?: string;
   movieReleaseName?: string;
   subtitleFileName?: string;
+  fpsMilli?: number;
 };
 
 // ---------------------------------------------------------------------------
@@ -1127,6 +1129,12 @@ export function createClient(config?: CuboClientConfig): CuboClient {
             language: track.lang as string,
             release: track.movieReleaseName || track.subtitleFileName || undefined,
             hashMatch: track.m === 'h',
+            ...(typeof track.fpsMilli === 'number' &&
+            Number.isFinite(track.fpsMilli) &&
+            track.fpsMilli >= 10_000 &&
+            track.fpsMilli <= 240_000
+              ? { fps: track.fpsMilli / 1000 }
+              : {}),
           }));
       },
     },

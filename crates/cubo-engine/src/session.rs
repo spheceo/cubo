@@ -57,6 +57,10 @@ const PREFETCH_OPENING_SECONDS: f64 = 180.0;
 /// Caps the warm-up for high-bitrate files (about three minutes of 1080p).
 const PREFETCH_OPENING_MAX_BYTES: u64 = 192 * 1024 * 1024;
 const PREFETCH_OPENING_TIMEOUT: Duration = Duration::from_secs(90);
+const PREFETCH_PREVIEW_WARM_BYTES: u64 = 8 * 1024 * 1024;
+const PREFETCH_PAUSE_GRACE: Duration = Duration::from_secs(20);
+const CACHED_TORRENT_TIMEOUT: Duration = Duration::from_millis(450);
+const MAX_CACHED_TORRENT_BYTES: u64 = 2 * 1024 * 1024;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -87,6 +91,10 @@ pub struct CreateSessionRequest {
     /// re-encode it.
     #[serde(default)]
     pub native: bool,
+    /// Skip MKV Cues indexing (used by preview clip extraction, which never
+    /// builds a full-movie HLS segment plan and should not wait on tail cues).
+    #[serde(default)]
+    pub skip_index: bool,
     /// Extra peers to connect to immediately (tests, local seeds).
     #[serde(default)]
     pub peers: Vec<SocketAddr>,
@@ -186,6 +194,7 @@ struct Inner {
     remuxer: Option<Arc<Remuxer>>,
     audio_tracks: Vec<AudioTrack>,
     audio_index: Option<u32>,
+    video_fps: Option<f64>,
     video_transcode: bool,
     timeline: Timeline,
     last_seen: Instant,
@@ -246,6 +255,8 @@ pub struct SessionStatus {
     pub audio_tracks: Vec<AudioTrack>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub audio_index: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub video_fps: Option<f64>,
     /// The video is re-encoded rather than copied (interlaced source, or
     /// the client asked after a decode failure).
     pub video_transcode: bool,
@@ -418,6 +429,9 @@ pub struct SessionManager {
     /// Torrents a finished prefetch parked: kept paused (not downloaded in
     /// the background) until a session actually plays them.
     parked: Mutex<HashSet<usize>>,
+    /// Torrents kept alive briefly after an info-page prefetch so clicking
+    /// Play within seconds reuses live peers instead of reconnecting.
+    warm_grace: Mutex<HashMap<usize, Instant>>,
 }
 
 impl SessionManager {
@@ -448,6 +462,7 @@ impl SessionManager {
             byte_maps: Mutex::new(HashMap::new()),
             prefetching: Mutex::new(HashMap::new()),
             parked: Mutex::new(HashSet::new()),
+            warm_grace: Mutex::new(HashMap::new()),
         });
         let sweeper = Arc::downgrade(&manager);
         tokio::spawn(async move {
@@ -553,6 +568,12 @@ impl SessionManager {
                 .flatten()
                 .map(|id| id.to_string()),
         );
+        let now = Instant::now();
+        {
+            let mut grace = self.warm_grace.lock().unwrap();
+            grace.retain(|_, deadline| *deadline > now);
+            ids.extend(grace.keys().map(|id| id.to_string()));
+        }
         ids
     }
 
@@ -562,6 +583,14 @@ impl SessionManager {
             .unwrap()
             .values()
             .any(|id| *id == Some(torrent_id))
+    }
+
+    fn is_prefetching_hash(&self, info_hash: &str) -> bool {
+        self.prefetching
+            .lock()
+            .unwrap()
+            .keys()
+            .any(|key| key.split(':').next() == Some(info_hash))
     }
 
     /// Whether a live session plays (or is resolving to play) this file.
@@ -666,6 +695,7 @@ impl SessionManager {
                 remuxer: None,
                 audio_tracks: Vec::new(),
                 audio_index: None,
+                video_fps: None,
                 video_transcode: false,
                 timeline: Timeline::default(),
                 last_seen: Instant::now(),
@@ -791,7 +821,7 @@ impl SessionManager {
     }
 
     pub fn status(&self, session: &PlaybackSession) -> SessionStatus {
-        let (phase, failure, source, mode, duration, remuxer, audio_tracks, audio_index, video_transcode, timeline) =
+        let (phase, failure, source, mode, duration, remuxer, audio_tracks, audio_index, video_fps, video_transcode, timeline) =
             session.update(|inner| {
                 (
                     inner.phase,
@@ -802,6 +832,7 @@ impl SessionManager {
                     inner.remuxer.clone(),
                     inner.audio_tracks.clone(),
                     inner.audio_index,
+                    inner.video_fps,
                     inner.video_transcode,
                     inner.timeline.clone(),
                 )
@@ -835,6 +866,7 @@ impl SessionManager {
             remux: remuxer.map(|remuxer| remuxer.status()),
             audio_tracks,
             audio_index,
+            video_fps,
             video_transcode,
             timeline,
         }
@@ -898,7 +930,7 @@ impl SessionManager {
             })
         };
         let url = self.stream_url(source.torrent_id, source.file_index);
-        let media = self.media_info(&source).await;
+        let media = self.media_info(&source, request.skip_index).await;
         let (probe, index, timings) = match media {
             Ok(media) => media,
             Err(failure) => {
@@ -1005,6 +1037,7 @@ impl SessionManager {
             inner.remuxer = remuxer.clone();
             inner.audio_tracks = probe.audio_tracks.clone();
             inner.audio_index = probe.audio_stream_index;
+            inner.video_fps = probe.video_fps;
             inner.video_transcode = video_transcode;
             inner.phase = Phase::Ready;
             inner.timeline.ready_ms = Some(ready);
@@ -1037,6 +1070,7 @@ impl SessionManager {
     async fn media_info(
         self: &Arc<Self>,
         source: &Source,
+        skip_index: bool,
     ) -> Result<(MediaProbe, Option<MkvIndex>, MediaTimings), Failure> {
         let key = format!("{}:{}", source.info_hash, source.file_index);
         let lock = self
@@ -1071,7 +1105,7 @@ impl SessionManager {
                 (probe, started.elapsed().as_millis() as u64)
             },
             async {
-                if is_mkv {
+                if is_mkv && !skip_index {
                     let index = mkv_index::read_index(&index_source).await;
                     Some((index, started.elapsed().as_millis() as u64))
                 } else {
@@ -1115,12 +1149,14 @@ impl SessionManager {
                 }
             });
         }
-        let mut cache = self.media_cache.lock().unwrap();
-        if cache.len() >= MEDIA_CACHE_ENTRIES {
-            cache.clear();
-            self.byte_maps.lock().unwrap().clear();
+        if !skip_index {
+            let mut cache = self.media_cache.lock().unwrap();
+            if cache.len() >= MEDIA_CACHE_ENTRIES {
+                cache.clear();
+                self.byte_maps.lock().unwrap().clear();
+            }
+            cache.insert(key, (probe.clone(), index.clone()));
         }
-        cache.insert(key, (probe.clone(), index.clone()));
         Ok((probe, index, timings))
     }
 
@@ -1175,6 +1211,35 @@ impl SessionManager {
         }
     }
 
+    async fn fetch_cached_torrent(&self, info_hash: Id20) -> Option<Vec<u8>> {
+        let upper = info_hash.as_string().to_ascii_uppercase();
+        let url = format!("https://itorrents.org/torrent/{upper}.torrent");
+        let fetch = async {
+            let mut response = self.http.get(&url).send().await.ok()?;
+            if !response.status().is_success()
+                || response
+                    .content_length()
+                    .is_some_and(|length| length > MAX_CACHED_TORRENT_BYTES)
+            {
+                return None;
+            }
+            let mut bytes = Vec::new();
+            while let Some(chunk) = response.chunk().await.ok()? {
+                if bytes.len() as u64 + chunk.len() as u64 > MAX_CACHED_TORRENT_BYTES {
+                    return None;
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            let parsed = librqbit_core::torrent_metainfo::torrent_from_bytes(&bytes).ok()?;
+            let matches = parsed.info_hash == info_hash;
+            matches.then_some(bytes)
+        };
+        tokio::time::timeout(CACHED_TORRENT_TIMEOUT, fetch)
+            .await
+            .ok()
+            .flatten()
+    }
+
     /// Adds (or reuses) the torrent and selects the file to play.
     ///
     /// Order matters for speed: a torrent rqbit already manages is used as
@@ -1212,6 +1277,7 @@ impl SessionManager {
             .ok()
             .and_then(|magnet| magnet.as_id20());
         let managed = magnet_hash.and_then(|hash| self.rqbit.get(TorrentIdOrHash::Hash(hash)));
+        let mut cached_torrent_hit = false;
 
         let (torrent_id, handle, existing) = if let Some(handle) = managed {
             (handle.id(), handle, true)
@@ -1221,7 +1287,21 @@ impl SessionManager {
                 .and_then(|path| std::fs::read(path).ok());
             let add = match saved {
                 Some(bytes) => AddTorrent::from_bytes(bytes),
-                None => AddTorrent::from_url(request.magnet.clone()),
+                None => {
+                    let cached = if request.peers.is_empty() {
+                        match magnet_hash {
+                            Some(hash) => self.fetch_cached_torrent(hash).await,
+                            None => None,
+                        }
+                    } else {
+                        None
+                    };
+                    cached_torrent_hit = cached.is_some();
+                    match cached {
+                        Some(bytes) => AddTorrent::from_bytes(bytes),
+                        None => AddTorrent::from_url(request.magnet.clone()),
+                    }
+                }
             };
             let response = tokio::time::timeout(RESOLVE_TIMEOUT, self.rqbit.add_torrent(add, Some(options)))
                 .await
@@ -1294,6 +1374,7 @@ impl SessionManager {
             file = %file_name,
             file_bytes = file_len,
             reused = existing,
+            cached_torrent_hit,
             lookup_ms,
             select_ms,
             record_ms = started.elapsed().as_millis() as u64 - lookup_ms - select_ms,
@@ -1331,7 +1412,6 @@ impl SessionManager {
         tokio::spawn(async move {
             let started = Instant::now();
             let result = manager.run_prefetch(&key, &request).await;
-            let torrent_id = manager.prefetching.lock().unwrap().remove(&key).flatten();
             match result {
                 Ok((source, duration)) => {
                     let playing = manager.live_info_hashes().contains(&source.info_hash);
@@ -1340,12 +1420,49 @@ impl SessionManager {
                         // title page warmed what Play then opened). Its
                         // session drives the download; a second stream over
                         // the opening only splits a slow swarm.
+                        manager.prefetching.lock().unwrap().remove(&key);
                     } else if playing {
                         manager.warm_opening(&source, duration).await;
                         manager.deselect_prefetched(&source).await;
+                        manager.prefetching.lock().unwrap().remove(&key);
                     } else {
-                        manager.parked.lock().unwrap().insert(source.torrent_id);
-                        let _ = manager.rqbit.pause(&source.handle).await;
+                        // Keep `prefetching` active while warming the opening
+                        // prefix so the 5 s maintenance loop does not pause
+                        // the torrent mid-warm-up.
+                        manager
+                            .warm_prefix(&source, PREFETCH_PREVIEW_WARM_BYTES, Duration::from_secs(8))
+                            .await;
+                        let deadline = Instant::now() + PREFETCH_PAUSE_GRACE;
+                        manager
+                            .warm_grace
+                            .lock()
+                            .unwrap()
+                            .insert(source.torrent_id, deadline);
+                        manager.prefetching.lock().unwrap().remove(&key);
+                        let pauser = manager.clone();
+                        let source = source.clone();
+                        tokio::spawn(async move {
+                            tokio::time::sleep(PREFETCH_PAUSE_GRACE).await;
+                            {
+                                let mut grace = pauser.warm_grace.lock().unwrap();
+                                if grace
+                                    .get(&source.torrent_id)
+                                    .is_some_and(|saved| *saved <= deadline)
+                                {
+                                    grace.remove(&source.torrent_id);
+                                }
+                            }
+                            if pauser.live_info_hashes().contains(&source.info_hash)
+                                || pauser.is_prefetching_hash(&source.info_hash)
+                                || pauser
+                                    .live_torrent_ids()
+                                    .contains(&source.torrent_id.to_string())
+                            {
+                                return;
+                            }
+                            pauser.parked.lock().unwrap().insert(source.torrent_id);
+                            let _ = pauser.rqbit.pause(&source.handle).await;
+                        });
                     }
                     tracing::info!(
                         target: "session",
@@ -1356,6 +1473,7 @@ impl SessionManager {
                     );
                 }
                 Err(failure) => {
+                    let torrent_id = manager.prefetching.lock().unwrap().remove(&key).flatten();
                     if let Some(id) = torrent_id {
                         if !manager.live_torrent_ids().contains(&id.to_string()) {
                             if let Some(handle) = manager.rqbit.get(TorrentIdOrHash::Id(id)) {
@@ -1399,6 +1517,68 @@ impl SessionManager {
         }
         if let Err(error) = self.rqbit.update_only_files(&source.handle, &wanted).await {
             tracing::warn!(target: "session", file = %source.file_name, error = %format!("{error:#}"), "could not deselect a prefetched file");
+        }
+    }
+
+    async fn warm_prefix(&self, source: &Source, max_bytes: u64, timeout: Duration) {
+        let end = max_bytes.min(source.file_len);
+        if end == 0 {
+            return;
+        }
+        let url = self.stream_url(source.torrent_id, source.file_index);
+        let started = Instant::now();
+        let read = async {
+            let mut response = self
+                .http
+                .get(&url)
+                .header(reqwest::header::RANGE, format!("bytes=0-{}", end - 1))
+                .send()
+                .await?
+                .error_for_status()?;
+            let mut bytes = 0u64;
+            while bytes < end {
+                let Some(chunk) = response.chunk().await? else {
+                    break;
+                };
+                bytes += chunk.len() as u64;
+            }
+            Ok::<u64, reqwest::Error>(bytes)
+        };
+        let abort = async {
+            loop {
+                if self.file_wanted(&source.info_hash, source.file_index) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        let outcome = tokio::time::timeout(timeout, async {
+            tokio::pin!(read);
+            tokio::pin!(abort);
+            tokio::select! {
+                result = &mut read => Some(result),
+                _ = &mut abort => None,
+            }
+        })
+        .await;
+        match outcome {
+            Ok(Some(Ok(bytes))) if bytes >= max_bytes => tracing::info!(
+                target: "session",
+                file = %source.file_name,
+                bytes,
+                warm_ms = started.elapsed().as_millis() as u64,
+                "prefetch warmed the prefix"
+            ),
+            Ok(Some(Ok(bytes))) => tracing::info!(
+                target: "session",
+                file = %source.file_name,
+                bytes,
+                warm_ms = started.elapsed().as_millis() as u64,
+                "prefetch prefix stream ended"
+            ),
+            Ok(Some(Err(error))) => tracing::info!(target: "session", file = %source.file_name, %error, "prefetch could not warm the prefix"),
+            Ok(None) => tracing::info!(target: "session", file = %source.file_name, "prefetch prefix warm-up stopped for playback"),
+            Err(_) => tracing::info!(target: "session", file = %source.file_name, "prefetch prefix warm-up timed out"),
         }
     }
 
@@ -1460,7 +1640,7 @@ impl SessionManager {
             .await
             .map_err(|_| Failure::new("metadata_timeout", "The torrent did not start in time."))?
             .map_err(|error| Failure::new("internal", format!("The torrent failed to start: {error:#}")))?;
-        let (probe, index, timings) = self.media_info(&source).await?;
+        let (probe, index, timings) = self.media_info(&source, false).await?;
         tracing::info!(
             target: "session",
             file = %source.file_name,
@@ -1681,6 +1861,7 @@ mod tests {
             video_codec: Some(video.into()),
             interlaced: false,
             video_height: Some(1080),
+            video_fps: Some(23.976),
             audio_codec: Some(audio.into()),
             audio_stream_index: Some(1),
             audio_tracks: vec![],
@@ -1795,6 +1976,7 @@ mod tests {
             transcode_video: false,
             native: false,
             peers: Vec::new(),
+            skip_index: false,
         });
         assert!(session.is_live());
         assert!(session.info_hash().is_none());

@@ -1,6 +1,12 @@
 import { strict as assert } from 'node:assert';
 import { test } from 'node:test';
-import { parseSubtitleCues, rankSubtitleTracks, releaseTraits } from './subtitles';
+import {
+  isNonSpeechCue,
+  parseSubtitleCues,
+  rankSubtitleTracks,
+  releaseTraits,
+  rescaleSubtitleCues,
+} from './subtitles';
 
 test('ASS override tags are stripped from cue text', () => {
   const [cue] = parseSubtitleCues(
@@ -55,4 +61,58 @@ test('a hash match beats every name match, and nothing known keeps the provider 
   const tracks = [...DOME, { id: 'hash', hashMatch: true }];
   assert.equal(rankSubtitleTracks(tracks, ['Under.the.Dome.S02E01.720p.BluRay.x264-DEMAND.mkv'])[0]?.id, 'hash');
   assert.deepEqual(rankSubtitleTracks(DOME, [null]).map((track) => track.id), ['lol', 'krissz', 'demand', 'none']);
+  const competingHashes = [
+    { id: 'hash-a', hashMatch: true, release: 'Under.the.Dome.S02E01.BDRip.x264-DEMAND' },
+    { id: 'hash-b', hashMatch: true },
+  ];
+  assert.deepEqual(
+    rankSubtitleTracks(competingHashes, ['Under.the.Dome.S02E01.720p.BluRay.x264-DEMAND.mkv']).map(
+      (track) => track.id,
+    ),
+    ['hash-a', 'hash-b'],
+  );
+});
+
+test('rescaleSubtitleCues retimes standard frame-rate mismatches', () => {
+  const cues = [{ start: 10, end: 12, text: 'hello', align: 8 }];
+  const scaled = rescaleSubtitleCues(cues, 23.976, 25);
+  const ratio = 23.976 / 25;
+  assert.notEqual(scaled, cues);
+  assert.ok(Math.abs((scaled[0]?.start ?? 0) - 10 * ratio) < 1e-9);
+  assert.ok(Math.abs((scaled[0]?.end ?? 0) - 12 * ratio) < 1e-9);
+  assert.equal(scaled[0]?.text, 'hello');
+  assert.equal(scaled[0]?.align, 8);
+  assert.equal(cues[0]?.start, 10);
+});
+
+test('rescaleSubtitleCues leaves matching, missing, and extreme rates untouched', () => {
+  const cues = [{ start: 10, end: 12, text: 'hello' }];
+  assert.equal(rescaleSubtitleCues(cues, null, 25), cues);
+  assert.equal(rescaleSubtitleCues(cues, 24.999, 25), cues);
+  assert.equal(rescaleSubtitleCues(cues, 10, 25), cues);
+});
+
+test('a matching frame rate ranks ahead of a mismatched one', () => {
+  const tracks = [
+    { id: 'mismatch', fps: 25 },
+    { id: 'match', fps: 23.98 },
+    { id: 'unknown' },
+  ];
+  assert.deepEqual(
+    rankSubtitleTracks(tracks, [null], 23.976).map((track) => track.id),
+    ['match', 'unknown', 'mismatch'],
+  );
+  assert.deepEqual(
+    rankSubtitleTracks(tracks, [null]).map((track) => track.id),
+    ['mismatch', 'match', 'unknown'],
+  );
+});
+
+test('isNonSpeechCue spots lyrics, sound effects, and subtitler credits', () => {
+  assert.equal(isNonSpeechCue('♪ never gonna give you up ♪'), true);
+  assert.equal(isNonSpeechCue('[DOOR SLAMS]'), true);
+  assert.equal(isNonSpeechCue('  (indistinct chatter)  '), true);
+  assert.equal(isNonSpeechCue('Synced by example\nOpenSubtitles.org'), true);
+  assert.equal(isNonSpeechCue('A line of dialogue'), false);
+  assert.equal(isNonSpeechCue('[DOOR SLAMS]\nWhat was that?'), false);
 });

@@ -37,6 +37,7 @@ import {
   type BufferedRange,
   type PlayerFailure,
   type PlayerSubtitle,
+  type SubtitleSyncState,
 } from './video-player';
 import {
   closeSession,
@@ -57,6 +58,7 @@ import {
   getSubtitleMatch,
   shipClientLog,
   recordPlayback,
+  syncSessionSubtitles,
   type SkipSegments,
 } from '@/lib/local-engine';
 import { supportsHevcRemux } from '@/lib/media-compatibility';
@@ -92,7 +94,7 @@ import { needsReencode, rememberReencode } from '@/lib/decode-fallback';
 import { detectRecapPreview, endWindow, recapWindow, withDialogueCredits, withRecapPreview } from '@/lib/recap-preview';
 import { forgetSource, loadShowSource, loadSource, rememberShowSource, rememberSource } from '@/lib/source-affinity';
 import { recentStalls, stalledTooLong, stuckAtPlayhead, stalledWithin, type Stall } from '@/lib/starvation';
-import { loadSubtitleCues, rankSubtitleTracks, type SubtitleCue } from '@/lib/subtitles';
+import { isNonSpeechCue, loadSubtitleCues, rankSubtitleTracks, rescaleSubtitleCues, type SubtitleCue } from '@/lib/subtitles';
 import { useDrawerDialog } from '@/lib/use-drawer-dialog';
 import { prefetchTitle, rankForPlayback } from '@/lib/source-prefetch';
 import { fetchStreams } from '@/lib/stream-cache';
@@ -103,14 +105,14 @@ import type { SubtitleReleaseHint } from '@cubo/core';
  *  tried in total, and how long the leader runs alone before a backup joins. */
 const RACE_CONCURRENCY = 3;
 const RACE_MAX_ATTEMPTS = 5;
-const RACE_STAGGER_MS = 5_000;
+const RACE_STAGGER_MS = 2_000;
 /** A racer pulling the header at least this fast (MiB/s) is left alone. */
 const RACE_HEALTHY_MBPS = 2;
 /** A lower-quality source that is ready first waits this long for a
  *  better one still in the race, and up to the max while that one is
  *  visibly downloading. */
-const QUALITY_HOLD_MS = 8_000;
-const QUALITY_HOLD_MAX_MS = 20_000;
+const QUALITY_HOLD_MS = 5_000;
+const QUALITY_HOLD_MAX_MS = 15_000;
 /** A saved position moving back further than this is logged. */
 const BACKWARD_JUMP_LOG_SECONDS = 60;
 /** How close to the end the next episode gets warmed. */
@@ -174,6 +176,65 @@ function sessionStage(status: PlaybackSessionStatus): number {
   return STAGE.ready;
 }
 
+type SubtitleSyncReason = 'enable' | 'seek' | 'retry' | 'manual';
+
+type SubtitleSyncCacheEntry = {
+  trackId: string;
+  offsetSeconds: number;
+  manual?: boolean;
+  at: number;
+};
+
+const SUBTITLE_SYNC_CACHE_KEY = 'cubo.subsync.v1';
+const SUBTITLE_SYNC_CACHE_LIMIT = 100;
+const SUBTITLE_SYNC_RETRY_MS = [3_000, 7_000, 14_000, 22_000, 35_000, 50_000, 70_000] as const;
+
+function isSubtitleSyncCacheEntry(value: unknown): value is SubtitleSyncCacheEntry {
+  if (!value || typeof value !== 'object') return false;
+  const entry = value as Partial<SubtitleSyncCacheEntry>;
+  return typeof entry.trackId === 'string'
+    && typeof entry.offsetSeconds === 'number'
+    && Number.isFinite(entry.offsetSeconds)
+    && typeof entry.at === 'number'
+    && Number.isFinite(entry.at)
+    && (entry.manual === undefined || typeof entry.manual === 'boolean');
+}
+
+function readSubtitleSyncCache(): Record<string, SubtitleSyncCacheEntry> {
+  if (typeof window === 'undefined') return {};
+  try {
+    const raw = window.localStorage.getItem(SUBTITLE_SYNC_CACHE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const cache: Record<string, SubtitleSyncCacheEntry> = {};
+    for (const [key, value] of Object.entries(parsed)) {
+      if (isSubtitleSyncCacheEntry(value)) cache[key] = value;
+    }
+    return cache;
+  } catch {
+    return {};
+  }
+}
+
+function readSubtitleSyncCacheEntry(key: string): SubtitleSyncCacheEntry | null {
+  return readSubtitleSyncCache()[key] ?? null;
+}
+
+function writeSubtitleSyncCacheEntry(key: string, entry: SubtitleSyncCacheEntry): void {
+  if (typeof window === 'undefined') return;
+  try {
+    const cache = readSubtitleSyncCache();
+    cache[key] = entry;
+    const kept = Object.entries(cache)
+      .sort(([, a], [, b]) => b.at - a.at)
+      .slice(0, SUBTITLE_SYNC_CACHE_LIMIT);
+    window.localStorage.setItem(SUBTITLE_SYNC_CACHE_KEY, JSON.stringify(Object.fromEntries(kept)));
+  } catch {
+    return;
+  }
+}
+
 export function WatchScreen({
   fullscreenTargetRef,
   mediaType,
@@ -231,10 +292,13 @@ export function WatchScreen({
   const [videoUrl, setVideoUrl] = useState<string | null>(null);
   const [videoIsHls, setVideoIsHls] = useState(false);
   const [videoDurationHint, setVideoDurationHint] = useState<number | null>(null);
+  const [videoFps, setVideoFps] = useState<number | null>(null);
   const [activeKey, setActiveKey] = useState<string | null>(null);
   const [progress, setProgress] = useState(0);
   const [subtitleTracks, setSubtitleTracks] = useState<PlayerSubtitle[]>([]);
   const [activeSubtitleId, setActiveSubtitleId] = useState<string | null>(null);
+  const [subtitleOffset, setSubtitleOffset] = useState(0);
+  const [subtitleSyncState, setSubtitleSyncState] = useState<SubtitleSyncState>('idle');
   /** Release hint (OpenSubtitles hash etc.) for the source actually playing.
    *  Null until Core computes it; subtitle lookup upgrades itself when it
    *  lands, replacing title-ID-matched tracks with release-exact ones. */
@@ -274,6 +338,11 @@ export function WatchScreen({
   const cacheClearingRef = useRef(false);
   /** The Core playback session currently attached to the player. */
   const sessionRef = useRef<{ connection: LocalEngineConnection; id: string } | null>(null);
+  const subtitleCandidatesByLangRef = useRef<Map<string, PlayerSubtitle[]>>(new Map());
+  const manualOffsetRef = useRef(false);
+  const syncAbortRef = useRef<AbortController | null>(null);
+  const syncRetryTimerRef = useRef<number | null>(null);
+  const runAutoSyncRef = useRef<(reason: SubtitleSyncReason, retryIndex?: number) => Promise<void>>(async () => {});
   const recoveriesRef = useRef<{ key: string; count: number; since: number } | null>(null);
   /** Startup timeline for the `playback_startup` diagnostic. */
   const startupRef = useRef<{
@@ -324,6 +393,9 @@ export function WatchScreen({
   const pickSubtitle = useCallback(
     (id: string | null) => {
       setActiveSubtitleId(id);
+      manualOffsetRef.current = false;
+      setSubtitleOffset(0);
+      setSubtitleSyncState('idle');
       if (foreignAudio) saveCaptionsOff(mediaType, mediaId, id === null);
       if (id === null) {
         updateCaptionPrefs({ enabled: false });
@@ -385,6 +457,7 @@ export function WatchScreen({
    *  and a stalled heartbeat can both report the same failure. */
   const recoveringRef = useRef<string | null>(null);
   const activeInfoHashRef = useRef<string | null>(null);
+  const activeFileIndexRef = useRef<number>(0);
   const lastDurationRef = useRef(0);
   const saveChainRef = useRef(Promise.resolve());
   const progressWriterRef = useRef<ProgressWriter | null>(null);
@@ -809,6 +882,10 @@ export function WatchScreen({
       }
 
       launch();
+      // On cold uncached titles (no remembered source racing ahead of `more`),
+      // start the top 2 swarms together at t=0 so a stale #1 seeder count
+      // never stalls startup for 2+ seconds.
+      if (auto && !more && queue.length > 0) launch();
       giveUpOrContinue();
     });
   }
@@ -830,6 +907,10 @@ export function WatchScreen({
     setResumeAt(startAt);
     activeInfoHashRef.current = stream.infoHash;
     setActiveKey(streamKey(stream));
+    setVideoFps(ready.videoFps ?? null);
+    setSubtitleOffset(0);
+    setSubtitleSyncState('idle');
+    manualOffsetRef.current = false;
     setSubtitleMatch(null);
     setPlayingRelease([ready.fileName ?? null, stream.title.split('\n')[0] || null]);
     setSkipSegments(null);
@@ -837,6 +918,7 @@ export function WatchScreen({
     setReencoding(ready.videoTranscode === true);
 
     const fileIndex = ready.fileIndex ?? stream.fileIdx ?? 0;
+    activeFileIndexRef.current = fileIndex;
     const id = ready.torrentId ?? ready.infoHash ?? '';
     activeSourceRef.current = { ...stream, fileIdx: fileIndex };
     activeAutoRef.current = switchable;
@@ -1244,11 +1326,23 @@ export function WatchScreen({
         if (cancelled) return;
         // Per language, the track timed on the playing release (or the
         // nearest one) comes first, so it is the one the menu keeps.
-        const prepared = prepareSubtitles(rankSubtitleTracks(tracks, playingRelease));
+        const ranked = rankSubtitleTracks(tracks, playingRelease, videoFps);
+        const displayNames = new Intl.DisplayNames(['en'], { type: 'language' });
+        const candidatesByLang = new Map<string, PlayerSubtitle[]>();
+        for (const track of ranked) {
+          const candidate = playerSubtitleForTrack(track, displayNames);
+          if (!candidate) continue;
+          const existing = candidatesByLang.get(candidate.language) ?? [];
+          if (existing.length < 4 && !existing.some((entry) => entry.id === candidate.id)) {
+            candidatesByLang.set(candidate.language, [...existing, candidate]);
+          }
+        }
+        const prepared = prepareSubtitles(ranked);
         // Upgrade passes must never leave the viewer worse off: a release
         // match that comes up empty (provider doesn't know this hash) keeps
         // the title-ID tracks already on screen.
         if (subtitleMatch != null && prepared.length === 0) return;
+        subtitleCandidatesByLangRef.current = candidatesByLang;
         setSubtitleTracks(prepared);
       })
       .catch(() => {
@@ -1259,7 +1353,171 @@ export function WatchScreen({
     return () => {
       cancelled = true;
     };
-  }, [mediaType, imdbId, season, episode, subtitleMatch, playingRelease]);
+  }, [mediaType, imdbId, season, episode, subtitleMatch, playingRelease, videoFps]);
+
+  async function runAutoSync(reason: SubtitleSyncReason, retryIndex = 0) {
+    if (status !== 'ready' || activeSubtitleId == null) return;
+    const session = sessionRef.current;
+    if (!session) return;
+    if (manualOffsetRef.current && reason !== 'manual') return;
+    const activeTrack = subtitleTracks.find((track) => track.id === activeSubtitleId);
+    if (!activeTrack) return;
+
+    const cacheKey = activeInfoHashRef.current
+      ? `${activeInfoHashRef.current}:${activeFileIndexRef.current}:${activeTrack.language}`
+      : null;
+    const rankedCandidates = subtitleCandidatesByLangRef.current.get(activeTrack.language) ?? [];
+
+    if (reason === 'enable' && cacheKey) {
+      const cached = readSubtitleSyncCacheEntry(cacheKey);
+      if (cached && (cached.manual === true || Math.abs(cached.offsetSeconds) < 180)) {
+        setSubtitleOffset(cached.offsetSeconds);
+        manualOffsetRef.current = Boolean(cached.manual);
+        setSubtitleSyncState(cached.manual ? 'idle' : 'synced');
+        if (cached.trackId !== activeTrack.id) {
+          const cachedTrack = rankedCandidates.find((track) => track.id === cached.trackId);
+          if (cachedTrack) {
+            setSubtitleTracks((current) => replaceSubtitleTrack(current, cachedTrack));
+            setActiveSubtitleId(cachedTrack.id);
+          }
+        }
+        return;
+      }
+    }
+
+    syncAbortRef.current?.abort();
+    if (syncRetryTimerRef.current != null) {
+      window.clearTimeout(syncRetryTimerRef.current);
+      syncRetryTimerRef.current = null;
+    }
+    const controller = new AbortController();
+    syncAbortRef.current = controller;
+    if (reason === 'enable' || reason === 'manual') setSubtitleSyncState('syncing');
+
+    const candidates = [activeTrack];
+    for (const candidate of rankedCandidates) {
+      if (candidates.length >= 3) break;
+      if (!candidates.some((track) => track.id === candidate.id)) candidates.push(candidate);
+    }
+
+    const loaded = await Promise.all(
+      candidates.map(async (track) => {
+        const cues = await loadSubtitleCues(track.src);
+        const rescaled = rescaleSubtitleCues(cues, track.fps, videoFps);
+        return {
+          id: track.id,
+          cues: rescaled.map((cue) => ({
+            start: cue.start,
+            end: cue.end,
+            nonSpeech: isNonSpeechCue(cue.text),
+          })),
+        };
+      }),
+    );
+    if (controller.signal.aborted) return;
+    const syncPayload = loaded.filter((track) => track.cues.length > 0);
+    if (syncPayload.length === 0) {
+      setSubtitleSyncState((previous) => (previous === 'syncing' ? 'idle' : previous));
+      return;
+    }
+
+    const result = await syncSessionSubtitles(
+      session.connection,
+      session.id,
+      {
+        positionSeconds: lastPositionRef.current,
+        maxOffsetSeconds: lastPositionRef.current < 180 ? 120 : 60,
+        candidates: syncPayload,
+      },
+      controller.signal,
+    );
+    if (controller.signal.aborted) return;
+
+    if (result) {
+      const snapped = Math.abs(result.offsetSeconds) < 0.08 ? 0 : Math.round(result.offsetSeconds * 100) / 100;
+      if (result.trackId !== activeTrack.id) {
+        const winningTrack = candidates.find((track) => track.id === result.trackId);
+        if (winningTrack) {
+          setSubtitleTracks((current) => replaceSubtitleTrack(current, winningTrack));
+          setActiveSubtitleId(result.trackId);
+        }
+      }
+      setSubtitleOffset(snapped);
+      manualOffsetRef.current = false;
+      setSubtitleSyncState('synced');
+      if (cacheKey) {
+        writeSubtitleSyncCacheEntry(cacheKey, {
+          trackId: result.trackId,
+          offsetSeconds: snapped,
+          manual: false,
+          at: Date.now(),
+        });
+      }
+      shipClientLog(session.connection, 'info', 'subtitle_synced', {
+        reason,
+        language: activeTrack.language,
+        offset_seconds: snapped,
+        confidence: Math.round(result.confidence * 100) / 100,
+        switched_track: result.trackId !== activeTrack.id,
+      });
+      return;
+    }
+
+    if ((reason === 'enable' || reason === 'retry') && retryIndex < SUBTITLE_SYNC_RETRY_MS.length) {
+      const delay = SUBTITLE_SYNC_RETRY_MS[retryIndex];
+      syncRetryTimerRef.current = window.setTimeout(() => {
+        syncRetryTimerRef.current = null;
+        void runAutoSyncRef.current('retry', retryIndex + 1);
+      }, delay);
+      setSubtitleSyncState('idle');
+    } else if (reason === 'manual') {
+      setSubtitleSyncState('failed');
+    } else {
+      setSubtitleSyncState((previous) => (previous === 'syncing' ? 'idle' : previous));
+    }
+  }
+  runAutoSyncRef.current = runAutoSync;
+
+  useEffect(() => {
+    if (status !== 'ready' || activeSubtitleId == null) return;
+    void runAutoSyncRef.current('enable');
+    return () => {
+      syncAbortRef.current?.abort();
+      syncAbortRef.current = null;
+      if (syncRetryTimerRef.current != null) {
+        window.clearTimeout(syncRetryTimerRef.current);
+        syncRetryTimerRef.current = null;
+      }
+    };
+  }, [status, activeSubtitleId, subtitleTracks, videoFps]);
+
+  const handleManualSubtitleOffset = useCallback(
+    (nextOffset: number) => {
+      const rounded = Math.round(nextOffset * 100) / 100;
+      manualOffsetRef.current = true;
+      setSubtitleOffset(rounded);
+      setSubtitleSyncState('idle');
+      syncAbortRef.current?.abort();
+      syncAbortRef.current = null;
+      if (syncRetryTimerRef.current != null) {
+        window.clearTimeout(syncRetryTimerRef.current);
+        syncRetryTimerRef.current = null;
+      }
+      const activeTrack = subtitleTracks.find((track) => track.id === activeSubtitleId);
+      if (activeSubtitleId != null && activeTrack && activeInfoHashRef.current) {
+        writeSubtitleSyncCacheEntry(
+          `${activeInfoHashRef.current}:${activeFileIndexRef.current}:${activeTrack.language}`,
+          {
+            trackId: activeSubtitleId,
+            offsetSeconds: rounded,
+            manual: true,
+            at: Date.now(),
+          },
+        );
+      }
+    },
+    [activeSubtitleId, subtitleTracks],
+  );
 
   const savePlaybackProgress = useCallback(
     (
@@ -1354,9 +1612,16 @@ export function WatchScreen({
         to: Math.round(targetSeconds),
       });
     }
+    if (Math.abs(targetSeconds - from) > 90 && !manualOffsetRef.current && activeSubtitleId != null) {
+      if (syncRetryTimerRef.current != null) window.clearTimeout(syncRetryTimerRef.current);
+      syncRetryTimerRef.current = window.setTimeout(() => {
+        syncRetryTimerRef.current = null;
+        void runAutoSyncRef.current('seek');
+      }, 3_500);
+    }
     lastPositionRef.current = targetSeconds;
     savePlaybackProgress(targetSeconds, lastDurationRef.current || videoDurationHint || 0, 0, false, true);
-  }, [itemKey, savePlaybackProgress, videoDurationHint]);
+  }, [activeSubtitleId, itemKey, savePlaybackProgress, videoDurationHint]);
 
   const persistLastPlayhead = useCallback(() => {
     playerFlushRef.current?.();
@@ -1735,6 +2000,14 @@ export function WatchScreen({
           onPickCaptionColor={(color: CaptionColor) => updateCaptionPrefs({ color })}
           subtitles={subtitleTracks}
           activeSubtitleId={activeSubtitleId}
+          subtitleOffset={subtitleOffset}
+          onSubtitleOffsetChange={handleManualSubtitleOffset}
+          subtitleSyncState={subtitleSyncState}
+          onResyncSubtitles={() => {
+            manualOffsetRef.current = false;
+            void runAutoSync('manual');
+          }}
+          videoFps={videoFps}
           initialTime={resumeAt}
           onPlaybackProgress={savePlaybackProgress}
           downloadedRanges={downloadedRanges}
@@ -2030,6 +2303,31 @@ function PlayerEpisodes({
 
 const MAX_SUBTITLE_LANGUAGES = 18;
 
+function playerSubtitleForTrack(track: SubtitleTrack, displayNames: Intl.DisplayNames): PlayerSubtitle | null {
+  let label: string | undefined;
+  try {
+    label = displayNames.of(track.language);
+  } catch {
+    // Skip language codes that cannot be presented clearly to viewers.
+  }
+  if (!label || label.toLowerCase() === track.language.toLowerCase()) return null;
+  return {
+    id: track.id,
+    src: apiUrl(`/api/subtitle-file?url=${encodeURIComponent(track.url)}&enc=2`),
+    language: track.language,
+    label,
+    fps: track.fps,
+  };
+}
+
+function replaceSubtitleTrack(tracks: PlayerSubtitle[], candidate: PlayerSubtitle): PlayerSubtitle[] {
+  const index = tracks.findIndex((track) => track.language === candidate.language);
+  if (index === -1) return [...tracks, candidate];
+  const next = [...tracks];
+  next[index] = candidate;
+  return next;
+}
+
 function prepareSubtitles(tracks: SubtitleTrack[]): PlayerSubtitle[] {
   const seen = new Set<string>();
   const displayNames = new Intl.DisplayNames(['en'], { type: 'language' });
@@ -2044,19 +2342,9 @@ function prepareSubtitles(tracks: SubtitleTrack[]): PlayerSubtitle[] {
     }
     if (seen.has(track.language)) continue;
     seen.add(track.language);
-    let label: string | undefined;
-    try {
-      label = displayNames.of(track.language);
-    } catch {
-      // Skip language codes that cannot be presented clearly to viewers.
-    }
-    if (!label || label.toLowerCase() === track.language.toLowerCase()) continue;
-    prepared.push({
-      id: track.id,
-      src: apiUrl(`/api/subtitle-file?url=${encodeURIComponent(track.url)}&enc=2`),
-      language: track.language,
-      label,
-    });
+    const preparedTrack = playerSubtitleForTrack(track, displayNames);
+    if (!preparedTrack) continue;
+    prepared.push(preparedTrack);
     if (prepared.length >= MAX_SUBTITLE_LANGUAGES) break;
   }
 

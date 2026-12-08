@@ -1,3 +1,4 @@
+import { useEffect } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { CatalogError } from '@/components/catalog-error';
 import { ContinueWatching, useContinueWatching } from '@/components/continue-watching';
@@ -10,6 +11,7 @@ import { HeroSkeleton, MediaRowsSkeleton } from '@/components/page-skeletons';
 import { ServicesRow } from '@/components/services-row';
 import { WatchLaterList } from '@/components/watch-later-list';
 import { heroEntry } from '@/lib/library';
+import { warmPreviewClip } from '@/lib/preview-clip';
 import { useFeaturedTitle } from '@/lib/use-featured-title';
 import { tmdbQueries } from '@/lib/queries';
 import { useDocumentTitle } from '@/lib/use-document-title';
@@ -53,6 +55,19 @@ export function HomePage() {
   }
 
   const resumed = resumeEntry && resumeTitle.data ? { entry: resumeEntry, title: resumeTitle.data } : null;
+
+  // Proactively warm the Home featured hero's preview clip in the background
+  // as soon as its details resolve (even when Continue Watching takes the hero,
+  // or before FeaturedHero finishes waiting on the library), so visiting Home
+  // or navigating back starts the hero preview immediately from disk cache.
+  useEffect(() => {
+    if (!connection || !featured.data) return;
+    const timer = window.setTimeout(() => {
+      void warmPreviewClip(connection, featured.data);
+    }, resumed ? 2_500 : 0);
+    return () => window.clearTimeout(timer);
+  }, [connection, featured.data, resumed]);
+
   const loading =
     !movies.data ||
     !shows.data ||

@@ -6,6 +6,7 @@ import {
   collectionPackRank,
   isAutomaticSource,
   isOversizedStream,
+  rankFastPreviewStreams,
   rankPreviewStreams,
   rankStreams,
   seasonPackRank,
@@ -337,4 +338,67 @@ test('English dub mode prefers releases that carry English audio for a German or
 
   // The original choice keeps today's order: the German-only release wins.
   assert.equal(rankStreams([gerEng, germanOnly], { transcode: true, hevc: true }, 'de')[0].infoHash, 'qxr');
+});
+
+test('fast previews rank a healthy 1080p H264 MKV ahead of a weaker MP4', () => {
+  const healthyMkv: Stream = {
+    ...single,
+    infoHash: 'healthy-mkv',
+    title: 'The.Gentlemen.S02E01.1080p.WEB-DL.x264',
+    filename: 'The.Gentlemen.S02E01.1080p.WEB-DL.x264.mkv',
+    seeders: 200,
+    sizeBytes: 1_600_000_000,
+  };
+  const weakMp4: Stream = {
+    ...single,
+    infoHash: 'weak-mp4',
+    title: 'The.Gentlemen.S02E01.1080p.WEB-DL.x264',
+    filename: 'The.Gentlemen.S02E01.1080p.WEB-DL.x264.mp4',
+    seeders: 6,
+    sizeBytes: 800_000_000,
+  };
+
+  assert.deepEqual(
+    rankFastPreviewStreams([weakMp4, healthyMkv], 'en', episode).map((stream) => stream.infoHash),
+    ['healthy-mkv', 'weak-mp4'],
+  );
+});
+
+test('fast previews still exclude captured, hardsubbed, 3D and oversized streams', () => {
+  const clean: Stream = {
+    ...single,
+    infoHash: 'clean',
+    filename: 'The.Gentlemen.S02E01.1080p.x264.mkv',
+  };
+  const excluded = [
+    {
+      ...single,
+      infoHash: 'cam',
+      title: 'The.Gentlemen.S02E01.1080p.CAMRip.x264',
+      filename: 'The.Gentlemen.S02E01.1080p.CAMRip.x264.mp4',
+    },
+    {
+      ...single,
+      infoHash: 'hardsub',
+      title: 'The.Gentlemen.S02E01.1080p.HC_ENGLISH.x264',
+      filename: 'The.Gentlemen.S02E01.1080p.HC_ENGLISH.x264.mp4',
+    },
+    {
+      ...single,
+      infoHash: '3d',
+      title: 'The.Gentlemen.S02E01.1080p.3D.FULL-SBS.x264',
+      filename: 'The.Gentlemen.S02E01.1080p.3D.FULL-SBS.x264.mkv',
+    },
+    {
+      ...single,
+      infoHash: 'oversized',
+      filename: 'The.Gentlemen.S02E01.1080p.x264.mkv',
+      sizeBytes: AUTO_PLAY_MAX_BYTES,
+    },
+  ];
+
+  assert.deepEqual(
+    rankFastPreviewStreams([...excluded, clean], 'en', episode).map((stream) => stream.infoHash),
+    ['clean'],
+  );
 });

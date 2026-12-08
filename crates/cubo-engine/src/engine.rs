@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::io::SeekFrom;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::process::Command;
@@ -23,6 +24,7 @@ use librqbit::{Api, DhtSessionConfig, ListenerMode, ListenerOptions, Session, Se
 use librqbit_dualstack_sockets::TcpListener as RqbitListener;
 use serde::Deserialize;
 use serde_json::json;
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::net::TcpListener;
 use tokio::sync::{Mutex, OnceCell, RwLock};
 use tokio_tungstenite::tungstenite::Message as TungsteniteMessage;
@@ -33,6 +35,7 @@ use uuid::Uuid;
 use crate::cache;
 use crate::pairing::{PairAttempt, PairingManager};
 use crate::paths::home_dir;
+use crate::preview::PreviewRequest;
 use crate::remuxer::RemuxError;
 use crate::session::{
     CreateSessionRequest, Mode as SessionMode, Phase as SessionPhase, SessionManager,
@@ -106,6 +109,7 @@ struct BridgeState {
     updater: Arc<UpdateManager>,
     /// Core-owned playback sessions (the rebuilt playback pipeline).
     sessions: Arc<SessionManager>,
+    previews: Arc<crate::preview::PreviewManager>,
 }
 
 impl BridgeState {
@@ -226,16 +230,17 @@ pub async fn start(download_dir: PathBuf) -> Result<u16, String> {
             ));
             let transcode = Arc::new(TranscodeManager::new());
             let download_dir = Arc::new(RwLock::new(download_dir));
+            let sessions_dir = state_path
+                .parent()
+                .unwrap_or(std::path::Path::new("."))
+                .join("sessions");
             let sessions = SessionManager::new(
                 session.clone(),
                 rqbit_port,
                 transcode.clone(),
                 store.clone(),
                 download_dir.clone(),
-                state_path
-                    .parent()
-                    .unwrap_or(std::path::Path::new("."))
-                    .join("sessions"),
+                sessions_dir.clone(),
             );
             let allowed_hosts = Arc::new(StdRwLock::new(local_machine_hosts(tailscale_address)));
             let state = BridgeState {
@@ -255,6 +260,9 @@ pub async fn start(download_dir: PathBuf) -> Result<u16, String> {
                 pairing,
                 updater: Arc::new(UpdateManager::new()),
                 sessions,
+                previews: Arc::new(crate::preview::PreviewManager::new(
+                    sessions_dir.with_file_name("preview-clips"),
+                )),
             };
             let router = bridge_router(state.clone());
 
@@ -744,8 +752,11 @@ fn bridge_router(state: BridgeState) -> Router {
         )
         .route("/v1/sessions/{id}/heartbeat", post(session_heartbeat))
         .route("/v1/sessions/{id}/close", post(close_session_beacon))
+        .route("/v1/sessions/{id}/subtitle-sync", post(session_subtitle_sync))
         .route("/v1/sessions/{id}/stream", get(session_stream))
         .route("/v1/sessions/{id}/hls/{file}", get(session_hls))
+        .route("/v1/preview", post(create_preview_clip))
+        .route("/v1/preview/clips/{key}", get(serve_preview_clip))
         .route("/v1/skip-segments", get(skip_segments))
         .route("/v1/library", get(library_snapshot))
         .route("/v1/library/progress", post(record_playback))
@@ -2597,6 +2608,347 @@ async fn session_heartbeat(
     }
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SubtitleSyncBody {
+    position_seconds: f64,
+    #[serde(default)]
+    max_offset_seconds: Option<f64>,
+    candidates: Vec<crate::subtitle_sync::SyncCandidate>,
+}
+
+async fn session_subtitle_sync(
+    State(state): State<BridgeState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<SubtitleSyncBody>,
+) -> Response {
+    if !is_authorized(&state, &headers) {
+        return unauthorized();
+    }
+    let Some(session) = state.sessions.get(&id) else {
+        return bridge_error(StatusCode::NOT_FOUND, "playback session not found".into());
+    };
+    if body.candidates.is_empty() || !body.position_seconds.is_finite() || body.position_seconds < 0.0 {
+        return StatusCode::NO_CONTENT.into_response();
+    }
+    let mut candidates = body.candidates;
+    candidates.truncate(5);
+    for candidate in &mut candidates {
+        candidate.cues.truncate(6000);
+    }
+    let max_offset = body.max_offset_seconds.unwrap_or(60.0);
+    let max_offset = if max_offset.is_finite() {
+        max_offset.clamp(5.0, 180.0)
+    } else {
+        60.0
+    };
+
+    let extraction = if let Some(remuxer) = session.remuxer() {
+        let Some((init, paths, fallback_start, origin)) =
+            remuxer.ready_audio_window(body.position_seconds, 120.0)
+        else {
+            tracing::info!(
+                target: "subtitle-sync",
+                session = %id,
+                position = body.position_seconds.round(),
+                "subtitle sync skipped: not enough converted audio yet"
+            );
+            return StatusCode::NO_CONTENT.into_response();
+        };
+        crate::subtitle_sync::extract_pcm_from_hls(
+            remuxer.ffmpeg_path(),
+            init,
+            &paths,
+            fallback_start,
+            origin,
+            crate::remuxer::OUTPUT_TS_OFFSET,
+        )
+        .await
+    } else {
+        let Some(ffmpeg) = state.transcode.ffmpeg_path() else {
+            return StatusCode::NO_CONTENT.into_response();
+        };
+        let Some(stream_url) = state.sessions.source_stream_url(&session) else {
+            return StatusCode::NO_CONTENT.into_response();
+        };
+        let ranges = state.sessions.available_ranges(&session);
+        let position = body.position_seconds;
+        let covering = ranges
+            .iter()
+            .copied()
+            .filter(|(start, end)| end - start >= 12.0)
+            .find(|(start, end)| position >= *start && position <= *end);
+        let Some((range_start, range_end)) = covering.or_else(|| {
+            ranges
+                .iter()
+                .copied()
+                .filter(|(start, end)| end - start >= 12.0)
+                .filter(|(start, _)| *start >= position && *start - position <= 15.0)
+                .min_by(|left, right| left.0.total_cmp(&right.0))
+        }) else {
+            return StatusCode::NO_CONTENT.into_response();
+        };
+        let mut window_start = (position - 15.0).max(range_start);
+        let window_end = (window_start + 75.0).min(range_end);
+        if window_end - window_start < 12.0 {
+            window_start = (window_end - 75.0).max(range_start);
+        }
+        if window_end - window_start < 12.0 {
+            return StatusCode::NO_CONTENT.into_response();
+        }
+        crate::subtitle_sync::extract_pcm_from_direct(
+            ffmpeg,
+            &stream_url,
+            window_start,
+            window_end - window_start,
+        )
+        .await
+    };
+
+    let (audio_start, pcm) = match extraction {
+        Ok(result) => result,
+        Err(error) => {
+            tracing::info!(
+                target: "subtitle-sync",
+                session = %id,
+                %error,
+                "subtitle sync audio extraction failed"
+            );
+            return StatusCode::NO_CONTENT.into_response();
+        }
+    };
+    if pcm.len() < crate::subtitle_sync::SAMPLE_RATE as usize * 10 {
+        tracing::info!(
+            target: "subtitle-sync",
+            session = %id,
+            samples = pcm.len(),
+            "subtitle sync audio window too short"
+        );
+        return StatusCode::NO_CONTENT.into_response();
+    }
+
+    let candidate_count = candidates.len();
+    let audio_seconds = pcm.len() as f64 / f64::from(crate::subtitle_sync::SAMPLE_RATE);
+    let aligned = tokio::task::spawn_blocking(move || {
+        let vad = crate::subtitle_sync::detect_speech_activity(&pcm);
+        crate::subtitle_sync::align_candidates(&vad, audio_start, &candidates, max_offset)
+    })
+    .await;
+    let matched = match aligned {
+        Ok(Some(matched)) => {
+            tracing::info!(
+                target: "subtitle-sync",
+                session = %id,
+                candidates = candidate_count,
+                audio_start = (audio_start * 10.0).round() / 10.0,
+                audio_seconds = (audio_seconds * 10.0).round() / 10.0,
+                track_id = %matched.track_id,
+                offset_seconds = (matched.offset_seconds * 100.0).round() / 100.0,
+                confidence = (matched.confidence * 100.0).round() / 100.0,
+                "subtitle sync matched"
+            );
+            matched
+        }
+        Ok(None) => {
+            tracing::info!(
+                target: "subtitle-sync",
+                session = %id,
+                candidates = candidate_count,
+                audio_start = (audio_start * 10.0).round() / 10.0,
+                audio_seconds = (audio_seconds * 10.0).round() / 10.0,
+                "subtitle sync found no confident match"
+            );
+            return StatusCode::NO_CONTENT.into_response();
+        }
+        Err(error) => {
+            tracing::info!(
+                target: "subtitle-sync",
+                session = %id,
+                %error,
+                "subtitle sync alignment failed"
+            );
+            return StatusCode::NO_CONTENT.into_response();
+        }
+    };
+
+    if let (Some(info_hash), Some(file_index)) = (session.info_hash(), session.file_index()) {
+        if let Err(error) = state
+            .store
+            .save_subtitle_sync(
+                format!("{info_hash}:{file_index}:{}", matched.track_id),
+                matched.track_id.clone(),
+                matched.offset_seconds,
+            )
+            .await
+        {
+            tracing::info!(
+                target: "subtitle-sync",
+                session = %id,
+                %error,
+                "could not persist subtitle sync"
+            );
+        }
+    }
+    (StatusCode::OK, Json(matched)).into_response()
+}
+
+async fn create_preview_clip(
+    State(state): State<BridgeState>,
+    headers: HeaderMap,
+    Json(body): Json<PreviewRequest>,
+) -> Response {
+    if !is_authorized(&state, &headers) {
+        return unauthorized();
+    }
+    if body.background && state.is_playback_active() {
+        return StatusCode::NO_CONTENT.into_response();
+    }
+    let download_dir = state.current_download_dir().await;
+    if cache::disk_is_critical(system::volume_free_bytes(&download_dir)) {
+        return StatusCode::NO_CONTENT.into_response();
+    }
+    match state
+        .previews
+        .get_or_build(&state.sessions, &state.transcode, body)
+        .await
+    {
+        Ok(response) => (StatusCode::OK, Json(response)).into_response(),
+        Err(error) => {
+            tracing::info!(target: "preview", %error, "preview clip unavailable");
+            StatusCode::NO_CONTENT.into_response()
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct PreviewClipQuery {
+    #[serde(default)]
+    token: Option<String>,
+}
+
+fn parse_bytes_range(value: &str, len: u64) -> Result<(u64, u64), ()> {
+    if len == 0 {
+        return Err(());
+    }
+    let spec = value.strip_prefix("bytes=").ok_or(())?;
+    if spec.contains(',') {
+        return Err(());
+    }
+    let (start_raw, end_raw) = spec.split_once('-').ok_or(())?;
+    let start_raw = start_raw.trim();
+    let end_raw = end_raw.trim();
+    if start_raw.is_empty() {
+        let suffix = end_raw.parse::<u64>().map_err(|_| ())?;
+        if suffix == 0 {
+            return Err(());
+        }
+        let start = len.saturating_sub(suffix);
+        return Ok((start, len - 1));
+    }
+    let start = start_raw.parse::<u64>().map_err(|_| ())?;
+    if start >= len {
+        return Err(());
+    }
+    let end = if end_raw.is_empty() {
+        len - 1
+    } else {
+        end_raw.parse::<u64>().map_err(|_| ())?.min(len - 1)
+    };
+    if end < start {
+        return Err(());
+    }
+    Ok((start, end))
+}
+
+fn preview_range_not_satisfiable(len: u64) -> Response {
+    Response::builder()
+        .status(StatusCode::RANGE_NOT_SATISFIABLE)
+        .header(ACCEPT_RANGES, "bytes")
+        .header(CONTENT_RANGE, format!("bytes */{len}"))
+        .body(Body::empty())
+        .unwrap_or_else(|error| bridge_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))
+}
+
+async fn serve_preview_clip(
+    State(state): State<BridgeState>,
+    Path(key): Path<String>,
+    Query(query): Query<PreviewClipQuery>,
+    headers: HeaderMap,
+) -> Response {
+    let authorized = query
+        .token
+        .as_deref()
+        .is_some_and(|token| is_valid_token(&state, token));
+    if !authorized {
+        return unauthorized();
+    }
+    let Some(path) = state.previews.clip_path(&key) else {
+        return bridge_error(StatusCode::BAD_REQUEST, "invalid preview key".into());
+    };
+    let metadata = match tokio::fs::metadata(&path).await {
+        Ok(metadata) if metadata.is_file() => metadata,
+        _ => return bridge_error(StatusCode::NOT_FOUND, "preview clip not found".into()),
+    };
+    let len = metadata.len();
+    let mut start = 0;
+    let mut end = len.saturating_sub(1);
+    let mut partial = false;
+    if let Some(range) = headers.get(RANGE) {
+        let parsed = range
+            .to_str()
+            .ok()
+            .and_then(|value| parse_bytes_range(value, len).ok());
+        let Some((range_start, range_end)) = parsed else {
+            return preview_range_not_satisfiable(len);
+        };
+        start = range_start;
+        end = range_end;
+        partial = true;
+    }
+
+    let length = if len == 0 {
+        0
+    } else {
+        end.saturating_sub(start).saturating_add(1)
+    };
+    let Ok(length_usize) = usize::try_from(length) else {
+        return bridge_error(StatusCode::INTERNAL_SERVER_ERROR, "preview clip is too large".into());
+    };
+    let mut file = match tokio::fs::File::open(&path).await {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return bridge_error(StatusCode::NOT_FOUND, "preview clip not found".into());
+        }
+        Err(error) => {
+            return bridge_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string());
+        }
+    };
+    if start > 0 {
+        if let Err(error) = file.seek(SeekFrom::Start(start)).await {
+            return bridge_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string());
+        }
+    }
+    let mut bytes = vec![0; length_usize];
+    if let Err(error) = file.read_exact(&mut bytes).await {
+        return bridge_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string());
+    }
+
+    let status = if partial { StatusCode::PARTIAL_CONTENT } else { StatusCode::OK };
+    let mut response = Response::builder()
+        .status(status)
+        .header(CONTENT_TYPE, "video/mp4")
+        .header(ACCEPT_RANGES, "bytes")
+        .header(CONTENT_LENGTH, length.to_string())
+        .header("cache-control", "private, max-age=31536000, immutable");
+    if partial {
+        response = response.header(CONTENT_RANGE, format!("bytes {start}-{end}/{len}"));
+    }
+    response
+        .body(Body::from(bytes))
+        .unwrap_or_else(|error| bridge_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))
+}
+
 /// Direct play: ranged bytes of the session's file.
 async fn session_stream(
     State(state): State<BridgeState>,
@@ -3146,6 +3498,7 @@ mod tests {
             .expect("load test store");
         let pairing = Arc::new(PairingManager::load(&test_dir).expect("load test pairing manager"));
         let pairing_dir = test_dir.clone();
+        let sessions_dir = pairing_dir.join("sessions");
         let transcode = Arc::new(TranscodeManager::new());
         let sessions = crate::session::SessionManager::for_tests(
             &pairing_dir,
@@ -3170,6 +3523,9 @@ mod tests {
             pairing,
             updater: Arc::new(UpdateManager::new()),
             sessions,
+            previews: Arc::new(crate::preview::PreviewManager::new(
+                sessions_dir.with_file_name("preview-clips"),
+            )),
         };
         tokio::spawn(async move {
             let service = bridge_router(state).into_make_service_with_connect_info::<SocketAddr>();
@@ -3301,6 +3657,42 @@ mod tests {
             .expect("unauthorized response");
         assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
 
+        let sync_body = json!({ "positionSeconds": 12.0, "candidates": [] });
+        for request in [
+            client
+                .post(format!("{base_url}/v1/sessions/missing/subtitle-sync"))
+                .json(&sync_body),
+            client
+                .post(format!("{base_url}/v1/sessions/missing/subtitle-sync"))
+                .header(AUTHORIZATION, "Bearer wrong-token")
+                .json(&sync_body),
+        ] {
+            let response = request.send().await.expect("subtitle sync auth response");
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        }
+
+        let preview_body = json!({ "cacheKey": "auth-test", "sources": [] });
+        for request in [
+            client
+                .post(format!("{base_url}/v1/preview"))
+                .json(&preview_body),
+            client
+                .post(format!("{base_url}/v1/preview"))
+                .header(AUTHORIZATION, "Bearer wrong-token")
+                .json(&preview_body),
+        ] {
+            let response = request.send().await.expect("preview auth response");
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        }
+
+        for url in [
+            format!("{base_url}/v1/preview/clips/auth-test"),
+            format!("{base_url}/v1/preview/clips/auth-test?token=wrong-token"),
+        ] {
+            let response = client.get(url).send().await.expect("preview clip auth response");
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        }
+
         let untrusted_origin = client
             .get(format!("{base_url}/v1/health"))
             .header(ORIGIN, "https://example.com")
@@ -3311,6 +3703,62 @@ mod tests {
             .headers()
             .get("access-control-allow-origin")
             .is_none());
+    }
+
+    #[test]
+    fn preview_range_parser_handles_single_byte_ranges() {
+        assert_eq!(parse_bytes_range("bytes=0-99", 1000), Ok((0, 99)));
+        assert_eq!(parse_bytes_range("bytes=100-", 1000), Ok((100, 999)));
+        assert_eq!(parse_bytes_range("bytes=-100", 1000), Ok((900, 999)));
+        assert_eq!(parse_bytes_range("bytes=800-2000", 1000), Ok((800, 999)));
+        assert!(parse_bytes_range("bytes=1000-", 1000).is_err());
+        assert!(parse_bytes_range("bytes=20-10", 1000).is_err());
+        assert!(parse_bytes_range("bytes=0-1,5-6", 1000).is_err());
+        assert!(parse_bytes_range("items=0-1", 1000).is_err());
+    }
+
+    #[tokio::test]
+    async fn preview_clips_support_full_and_partial_reads() {
+        let root = std::env::temp_dir().join(format!("cubo-preview-http-{}", Uuid::new_v4()));
+        let clip_dir = root.join("preview-clips");
+        std::fs::create_dir_all(&clip_dir).expect("create preview clips");
+        let bytes: Vec<u8> = (0..20_480).map(|index| (index % 251) as u8).collect();
+        std::fs::write(clip_dir.join("clip.mp4"), &bytes).expect("write preview clip");
+        let core = spawn_test_core(&root, 10 * 1024 * 1024).await;
+        let client = reqwest::Client::new();
+        let url = format!("{}/v1/preview/clips/clip?token={}", core.base_url, core.token);
+
+        let full = client.get(&url).send().await.expect("full clip response");
+        assert_eq!(full.status(), StatusCode::OK);
+        assert_eq!(
+            full.headers().get(ACCEPT_RANGES),
+            Some(&HeaderValue::from_static("bytes"))
+        );
+        let full_bytes = full.bytes().await.expect("full clip body");
+        assert_eq!(full_bytes.as_ref(), bytes.as_slice());
+
+        let partial = client
+            .get(&url)
+            .header(RANGE, "bytes=100-199")
+            .send()
+            .await
+            .expect("partial clip response");
+        assert_eq!(partial.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            partial.headers().get(CONTENT_RANGE),
+            Some(&HeaderValue::from_static("bytes 100-199/20480"))
+        );
+        let partial_bytes = partial.bytes().await.expect("partial clip body");
+        assert_eq!(partial_bytes.as_ref(), &bytes[100..200]);
+
+        let unsatisfiable = client
+            .get(&url)
+            .header(RANGE, "bytes=20480-")
+            .send()
+            .await
+            .expect("unsatisfiable clip response");
+        assert_eq!(unsatisfiable.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+        std::fs::remove_dir_all(&root).expect("remove preview test root");
     }
 
     #[test]
@@ -3400,13 +3848,14 @@ pub(crate) async fn spawn_test_core(root: &std::path::Path, cache_max_bytes: u64
     });
     let transcode = Arc::new(TranscodeManager::new());
     let download_lock = Arc::new(RwLock::new(download_dir.clone()));
+    let sessions_dir = root.join("sessions");
     let sessions = SessionManager::new(
         rqbit.clone(),
         rqbit_port,
         transcode.clone(),
         store.clone(),
         download_lock.clone(),
-        root.join("sessions"),
+        sessions_dir.clone(),
     );
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let bridge_port = listener.local_addr().unwrap().port();
@@ -3428,6 +3877,9 @@ pub(crate) async fn spawn_test_core(root: &std::path::Path, cache_max_bytes: u64
         pairing: Arc::new(PairingManager::load(root).unwrap()),
         updater: Arc::new(UpdateManager::new()),
         sessions,
+        previews: Arc::new(crate::preview::PreviewManager::new(
+            sessions_dir.with_file_name("preview-clips"),
+        )),
     };
     let maintenance = state.clone();
     tokio::spawn(async move { cache_maintenance_loop(maintenance).await });

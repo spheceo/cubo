@@ -96,8 +96,15 @@
   runs seconds behind.
 - Turning captions on picks the viewer's last-picked caption language,
   else English wherever it sits in the provider's list, else the first
-  track (`preferredSubtitleId`). The menu keeps the provider's order and
-  caps at 18 languages, but never cuts English.
+  track (`preferredSubtitleId`). When playback is ready, `WatchScreen`
+  automatically runs Core's audio-to-subtitle alignment
+  (`syncSessionSubtitles`) across the top 3 candidates for that language
+  (switching to a better-correlated candidate when found, rescaling
+  `fpsMilli` mismatches against `videoFps`, caching offsets locally and on
+  Core, retrying while opening dialogue buffers, and re-checking quietly
+  after >90 s seeks). `PlayerSettings → Subtitles → Sync` exposes manual
+  ±0.1 s / ±0.5 s nudges, Reset, and Auto-sync now. The menu keeps the
+  provider's order and caps at 18 languages, but never cuts English.
 - Subtitle cues honour a leftover ASS `{\anN}` tag: 7–9 go to the top
   (below the top chrome when it shows), 4–6 to the middle, left/centre/right
   by column. Every other `{\…}` override is stripped, and `\N` becomes a

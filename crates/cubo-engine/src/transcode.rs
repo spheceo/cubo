@@ -36,6 +36,7 @@ pub struct MediaProbe {
     pub interlaced: bool,
     /// Coded height of the video, for sizing a re-encode.
     pub video_height: Option<u32>,
+    pub video_fps: Option<f64>,
     /// Codec of the audio stream the remux will actually use.
     pub audio_codec: Option<String>,
     /// Absolute index of the chosen audio stream, for `-map 0:N`. Releases
@@ -296,6 +297,22 @@ fn is_interlaced(field_order: &str) -> bool {
     matches!(field_order, "tt" | "bb" | "tb" | "bt")
 }
 
+fn parse_frame_rate(raw: &str) -> Option<f64> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let fps = match raw.split_once('/') {
+        Some((numerator, denominator)) => {
+            let numerator = numerator.trim().parse::<f64>().ok()?;
+            let denominator = denominator.trim().parse::<f64>().ok()?;
+            numerator / denominator
+        }
+        None => raw.parse::<f64>().ok()?,
+    };
+    (fps.is_finite() && (10.0..=240.0).contains(&fps)).then_some(fps)
+}
+
 impl MediaProbe {
     pub fn video_copyable(&self) -> bool {
         self.video_codec
@@ -445,6 +462,8 @@ struct FfprobeStream {
     codec_name: Option<String>,
     field_order: Option<String>,
     height: Option<u32>,
+    avg_frame_rate: Option<String>,
+    r_frame_rate: Option<String>,
     #[serde(default)]
     tags: FfprobeTags,
     #[serde(default)]
@@ -523,29 +542,32 @@ impl TranscodeManager {
 
     pub async fn probe(&self, input_url: &str) -> Result<MediaProbe, String> {
         let ffprobe = self.ffprobe.as_ref().ok_or("ffprobe is not available")?;
-        // A cold torrent can legitimately need more than one timeout window:
-        // the killed attempt already pulled the header pieces into the cache,
-        // so an immediate retry usually finishes fast.
-        match self.probe_once(ffprobe, input_url).await {
-            Err(ProbeError::TimedOut) => {
-                tracing::info!(target: "probe", "source probe timed out; retrying once");
-                self.probe_once(ffprobe, input_url).await
-            }
-            result => result,
-        }
-        .map_err(|error| match error {
+        let fast = self.probe_with_caps(ffprobe, input_url, "2M", "1M", Duration::from_secs(15)).await;
+        let incomplete = fast
+            .as_ref()
+            .is_ok_and(|probe| probe.video_codec.is_none() || probe.duration_seconds.is_none());
+        let result = if fast.is_err() || incomplete {
+            tracing::info!(target: "probe", incomplete, "tight source probe did not finish; using full probe caps");
+            self.probe_with_caps(ffprobe, input_url, "10M", "5M", PROBE_TIMEOUT).await
+        } else {
+            fast
+        };
+        result.map_err(|error| match error {
             ProbeError::TimedOut => "probing the source timed out".to_string(),
             ProbeError::Failed(error) => error,
         })
     }
 
-    async fn probe_once(
+    async fn probe_with_caps(
         &self,
         ffprobe: &Path,
         input_url: &str,
+        analyze_duration: &str,
+        probe_size: &str,
+        timeout: Duration,
     ) -> Result<MediaProbe, ProbeError> {
         let output = tokio::time::timeout(
-            PROBE_TIMEOUT,
+            timeout,
             Command::new(ffprobe)
                 .args([
                     "-v",
@@ -559,9 +581,9 @@ impl TranscodeManager {
                     // made cold starts wait on megabytes of torrent data that
                     // add nothing. These caps bound the worst case tightly.
                     "-analyzeduration",
-                    "10M",
+                    analyze_duration,
                     "-probesize",
-                    "5M",
+                    probe_size,
                 ])
                 .arg(input_url)
                 .stdin(Stdio::null())
@@ -588,6 +610,9 @@ impl TranscodeManager {
         let interlaced = video
             .and_then(|stream| stream.field_order.as_deref())
             .is_some_and(is_interlaced);
+        let video_fps = video
+            .and_then(|stream| stream.avg_frame_rate.as_deref().and_then(parse_frame_rate))
+            .or_else(|| video.and_then(|stream| stream.r_frame_rate.as_deref().and_then(parse_frame_rate)));
         let audio = pick_audio_stream(&parsed.streams);
         let duration_seconds = parsed
             .format
@@ -619,6 +644,7 @@ impl TranscodeManager {
             video_codec,
             interlaced,
             video_height: video.and_then(|stream| stream.height),
+            video_fps,
             audio_codec: audio.and_then(|stream| stream.codec_name.clone()),
             audio_stream_index: audio.and_then(|stream| stream.index),
             audio_tracks: audio_tracks(&parsed.streams),
@@ -681,6 +707,28 @@ pub(crate) fn find_tool(name: &str) -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    mod frame_rate {
+        use super::super::parse_frame_rate;
+
+        #[test]
+        fn parses_fractional_and_plain_frame_rates() {
+            let fps = parse_frame_rate("24000/1001").expect("23.976 fps");
+            assert!((fps - 23.976023976).abs() < 1e-6, "{fps}");
+            assert_eq!(parse_frame_rate("25/1"), Some(25.0));
+            assert_eq!(parse_frame_rate("24/1"), Some(24.0));
+            assert_eq!(parse_frame_rate("23.976"), Some(23.976));
+        }
+
+        #[test]
+        fn rejects_zero_out_of_range_and_invalid_rates() {
+            assert_eq!(parse_frame_rate("0/0"), None);
+            assert_eq!(parse_frame_rate("1000/1"), None);
+            for raw in ["", "abc", "24/0", "9/1", "241/1", "24/1/2", "-24/1"] {
+                assert_eq!(parse_frame_rate(raw), None, "{raw}");
+            }
+        }
+    }
+
     mod audio_language {
         use super::super::{language_code, AudioTrack, MediaProbe};
 
@@ -700,6 +748,7 @@ mod tests {
                 video_codec: Some("hevc".into()),
                 interlaced: false,
                 video_height: Some(1080),
+                video_fps: Some(23.976),
                 audio_codec: Some("aac".into()),
                 audio_stream_index: Some(2),
                 audio_tracks: vec![
@@ -1070,6 +1119,39 @@ exec sleep 30"#,
         }
 
         #[tokio::test]
+        async fn incomplete_tight_probe_falls_back_to_full_caps() {
+            let fixture = Fixture::new();
+            let mut manager = TranscodeManager::new();
+            manager.ffprobe = Some(fixture.script(
+                "ffprobe",
+                r#"for input do :; done
+probesize=
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "-probesize" ]; then
+    probesize=$2
+    shift
+  fi
+  shift
+done
+printf '%s\n' "$probesize" >> "$input"
+if [ "$probesize" = "1M" ]; then
+  cat <<'JSON'
+{"streams":[],"format":{}}
+JSON
+else
+  cat <<'JSON'
+{"streams":[{"codec_type":"video","codec_name":"h264"}],"format":{"duration":"2.0"}}
+JSON
+fi"#,
+            ));
+            let log = fixture.0.join("caps");
+            let probe = manager.probe(log.to_str().unwrap()).await.unwrap();
+            assert_eq!(probe.video_codec.as_deref(), Some("h264"));
+            let caps = std::fs::read_to_string(log).unwrap();
+            assert_eq!(caps.lines().collect::<Vec<_>>(), ["1M", "5M"]);
+        }
+
+        #[tokio::test]
         async fn source_probe_reads_named_chapters() {
             let fixture = Fixture::new();
             let mut manager = TranscodeManager::new();
@@ -1109,7 +1191,7 @@ JSON"#,
                 "ffprobe",
                 r#"cat <<'JSON'
 {"streams":[
-  {"index":0,"codec_type":"video","codec_name":"h264","tags":{},"disposition":{"default":0}},
+  {"index":0,"codec_type":"video","codec_name":"h264","avg_frame_rate":"0/0","r_frame_rate":"25/1","tags":{},"disposition":{"default":0}},
   {"index":1,"codec_type":"audio","codec_name":"eac3","tags":{"language":"ger"},"disposition":{"default":1}},
   {"index":2,"codec_type":"audio","codec_name":"aac","tags":{"language":"eng"},"disposition":{"default":0}}
  ],
@@ -1117,6 +1199,7 @@ JSON"#,
 JSON"#,
             ));
             let probe = manager.probe("unused").await.unwrap();
+            assert_eq!(probe.video_fps, Some(25.0));
             let languages: Vec<_> = probe.audio_tracks.iter().map(|track| track.language.as_deref()).collect();
             assert_eq!(languages, [Some("de"), Some("en")]);
             // Without a choice the English-first default stands.

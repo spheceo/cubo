@@ -50,6 +50,10 @@ export function useCore(): CoreContextValue {
   return value;
 }
 
+export function useOptionalCore(): CoreContextValue | null {
+  return useContext(CoreContext);
+}
+
 export function CoreProvider({ children }: { children: React.ReactNode }) {
   const [connection, setConnection] = useState<LocalEngineConnection | null>(null);
   const [connectionChecked, setConnectionChecked] = useState(false);

@@ -60,16 +60,22 @@ re-encodes it; the player decodes on the viewing Mac.
   a magnet for a known torrent can hang on a fully downloaded file.
 - `POST /v1/prefetch` warms the next episode (last 12 minutes of the
   current one) and the title page's play target: metadata, header, probe.
-  It then parks the torrent (kept paused by maintenance until a session
-  plays it); sources that close without ever serving media are parked too,
-  so guesses and race losers never download whole files. A torrent that
-  is playing (the next episode of the same season pack) cannot be parked,
-  so the prefetched file is dropped from its selection instead — after
-  its first three minutes (at most 192 MiB) are read onto disk. The
-  player skips the recap on entry, often 60–110 s in, and that seek
-  landed on pieces nobody had fetched: auto-next stalled 6–54 s on three
-  of five Wayward Pines episodes (2026-10-19). Parked guesses stay
-  header-only.
+  Info-page prefetches warm an 8 MiB opening prefix (aborting immediately
+  if playback opens that file) and stay live for a 20 s grace window
+  (`warm_grace`) before pausing so clicking Play reuses live peers and
+  buffered opening pieces. Cold magnet resolution also races a verified
+  HTTPS `.torrent` metadata cache (`itorrents.org`, SHA-1 infohash
+  verified) and uses a tighter initial `ffprobe` budget (`1M` / `2M`,
+  falling back to `5M` / `10M`), while MKV startup indexing (`read_index`)
+  skips the 24 MiB tail cluster scan whenever video `Cues` already reach
+  within 20 s of container duration (only scanning short-video/long-audio
+  releases).
+  A torrent that is playing (the next episode of the same season pack)
+  cannot be parked, so the prefetched file is dropped from its selection
+  instead — after its first three minutes (at most 192 MiB) are read onto
+  disk. The player skips the recap on entry, often 60–110 s in, and that
+  seek landed on pieces nobody had fetched: auto-next stalled 6–54 s on
+  three of five Wayward Pines episodes (2026-10-19).
 - A closed session pauses its torrent only after a grace period with no
   live session on it: recovery and audio switches open a replacement on
   the same torrent, and an immediate pause drops every peer. A session
@@ -165,10 +171,19 @@ only the watchable span from the playhead to the first missing piece
 
 ## Previews
 
-Preview startup uses already-buffered footage where a full clip fits,
-otherwise an early scene past the opening titles (roughly 3–7 minutes for
-typical episodes/movies). Do not restore a random seek halfway through a
-cold torrent or make a loader animation delay media attachment.
+`AutoPreview` prefers Core's `POST /v1/preview` clip builder, which races
+the top 2 high-seeder sources (including H.264 MKVs via
+`rankFastPreviewStreams`) with `skip_index: true` so preview sessions do
+not spend seconds scanning MKV Cues, cuts a 20 s `+faststart` MP4 at the
+daily early scene (`90–300 s`), and caches clips on disk
+(`preview-clips/`, LRU capped at 24 files / 160 MiB) so revisits and
+homepage heroes play immediately from `0:00` with no cold seek. The
+Homepage hero and hovered title cards (`Link`, 450 ms hover pause) warm
+clips proactively with `background: true`, which returns `204` whenever
+full playback is active or another preview is already building. Older
+Cores fall back to racing the top 2 direct-play sources with
+`previewStart`. Do not restore a random seek halfway through a cold
+torrent or make a loader animation delay media attachment.
 
 ## What tests do and don't prove
 
@@ -180,10 +195,13 @@ against a local swarm with a virtual player (see `soak_tests.rs`).
 
 ## Open work
 
-- **Subtitle timing:** session playlists use absolute movie time. Remaining
-  validation: compare cues against audio on real remuxed sources with
-  unusual keyframe intervals. Tracks are now ranked by release (see
-  player-and-library.md); still open: the release hash goes to the addon
-  as a query string, which it ignores (it reads hints only from the path
-  segment, and the proxy allowlists forbid `&` there), and the provider's
-  `fpsMilli` is unused because Core does not report the file's frame rate.
+- **Subtitle timing:** OpenSubtitles release hints (`videoHash`,
+  `videoSize`, `filename`) are now translated into the Stremio path segment
+  by both Core (`catalog.rs`) and Vercel (`apps/web/api/subtitles.ts`),
+  Core reports `videoFps` for FPS-aware ranking and rescaling, and
+  `POST /v1/sessions/{id}/subtitle-sync` aligns top candidate subtitle
+  tracks against already-buffered local audio (`subtitle_sync.rs`,
+  pure-Rust VAD + FFT cross-correlation, zero extra torrent reads).
+  Remaining validation: test audio-sync accuracy across noisy action/music
+  scenes and consider embedded MKV/MP4 text subtitle extraction as a
+  follow-up.

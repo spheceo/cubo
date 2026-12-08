@@ -150,7 +150,7 @@ function stereo3dRank(stream: Stream): number {
 /** Below this many seeders a swarm is near-dead: Wayward Pines' 4-seeder
  *  WEB-DL delivered 0.19 Mbps against the 0.87 it needed while a 54-seeder
  *  pack of the same episode sat lower in the list. */
-const WEAK_SWARM_SEEDERS = 5;
+const WEAK_SWARM_SEEDERS = 12;
 
 /** 0 = a usable swarm (or an unknown count), 1 = near-dead. Seeder counts
  *  are stale tracker scrapes, so this only separates the nearly empty from
@@ -364,15 +364,22 @@ export function rankStreams(
     .sort((a, b) => {
       const by3d = stereo3dRank(a) - stereo3dRank(b);
       if (by3d !== 0) return by3d;
-      const byLanguage =
-        audioLanguageRank(a, nativeLanguage) - audioLanguageRank(b, nativeLanguage);
-      if (byLanguage !== 0) return byLanguage;
+      // Separate genuine original-language releases (0 or 1) from multi-audio
+      // foreign rips (2) and dubs/hardsubs (3) before swarm health, but never
+      // let a weak (<15 seeder) single-flag torrent outrank a 100-seeder
+      // clean release just because of an extra subtitle flag.
+      const langA = audioLanguageRank(a, nativeLanguage);
+      const langB = audioLanguageRank(b, nativeLanguage);
+      const byLangTier = (langA <= 1 ? 0 : langA) - (langB <= 1 ? 0 : langB);
+      if (byLangTier !== 0) return byLangTier;
       const byCapture = capturedReleaseRank(a) - capturedReleaseRank(b);
       if (byCapture !== 0) return byCapture;
       const byQuality = qualityRank(a) - qualityRank(b);
       if (byQuality !== 0) return byQuality;
       const bySwarm = weakSwarmRank(a) - weakSwarmRank(b);
       if (bySwarm !== 0) return bySwarm;
+      const byLanguage = langA - langB;
+      if (byLanguage !== 0) return byLanguage;
       const byPack = packRank(a, episode) - packRank(b, episode);
       if (byPack !== 0) return byPack;
       const bySizeClass = oversizedRank(a) - oversizedRank(b);
@@ -425,6 +432,56 @@ export function rankPreviewStreams(
       (streamSizeBytes(b) || Number.MAX_SAFE_INTEGER);
     if (bySize !== 0) return bySize;
     return qualityRank(a) - qualityRank(b);
+  });
+}
+
+/** Sources for Core's preview-clip builder. Unlike browser-only previews,
+ *  Core can cut a tiny clip from MKV/MP4 and re-encode it, so swarm health
+ *  leads container convenience: a well-seeded H.264 MKV starts sooner than a
+ *  nearly dead direct-play MP4. HEVC joins only when nothing lighter is
+ *  available. */
+export function rankFastPreviewStreams(
+  streams: Stream[],
+  nativeLanguage: AudioTarget = null,
+  episode?: EpisodeHint | null,
+): Stream[] {
+  const fast = streams.filter(
+    (stream) => isPlayableStream(stream, true, false) && isAutomaticSource(stream, nativeLanguage),
+  );
+  const playable = fast.length > 0
+    ? fast
+    : streams.filter(
+        (stream) => isPlayableStream(stream, true, true) && isAutomaticSource(stream, nativeLanguage),
+      );
+  const goodQuality = playable.filter((stream) =>
+    ['720p', '1080p'].includes(stream.quality?.toLowerCase() ?? ''),
+  );
+  const candidates = goodQuality.length > 0 ? goodQuality : playable;
+
+  return candidates.sort((a, b) => {
+    const langA = audioLanguageRank(a, nativeLanguage);
+    const langB = audioLanguageRank(b, nativeLanguage);
+    const byLangTier = (langA <= 1 ? 0 : langA) - (langB <= 1 ? 0 : langB);
+    if (byLangTier !== 0) return byLangTier;
+    const byCapture = capturedReleaseRank(a) - capturedReleaseRank(b);
+    if (byCapture !== 0) return byCapture;
+    const bySwarm = weakSwarmRank(a) - weakSwarmRank(b);
+    if (bySwarm !== 0) return bySwarm;
+    const byPack = packRank(a, episode) - packRank(b, episode);
+    if (byPack !== 0) return byPack;
+    const bySizeClass = oversizedRank(a) - oversizedRank(b);
+    if (bySizeClass !== 0) return bySizeClass;
+    const byBucket = seederBucket(b.seeders) - seederBucket(a.seeders);
+    if (byBucket !== 0) return byBucket;
+    // Among healthy swarms, prefer smaller 720p/compact rips so the 20 s
+    // preview clip downloads ~2x faster.
+    const bySize =
+      (streamSizeBytes(a) || Number.MAX_SAFE_INTEGER) -
+      (streamSizeBytes(b) || Number.MAX_SAFE_INTEGER);
+    if (bySize !== 0) return bySize;
+    const bySeeders = (b.seeders ?? 0) - (a.seeders ?? 0);
+    if (bySeeders !== 0) return bySeeders;
+    return Number(isBrowserPlayableStream(b)) - Number(isBrowserPlayableStream(a));
   });
 }
 

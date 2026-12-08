@@ -102,6 +102,30 @@ export function findActiveCue(cues: SubtitleCue[], time: number): SubtitleCue | 
   return null;
 }
 
+const SUBTITLER_CREDIT = /subtitles by|synced by|opensubtitles|addic7ed|subscene|www\.|\.com|\.org/i;
+
+export function isNonSpeechCue(text: string): boolean {
+  if (text.includes('♪') || text.includes('♫')) return true;
+  if (/^\s*[\[(][^\]\)]+[\])]\s*$/.test(text)) return true;
+  return text.split('\n').some((line) => SUBTITLER_CREDIT.test(line));
+}
+
+function validFps(fps: number | null | undefined): fps is number {
+  return typeof fps === 'number' && Number.isFinite(fps) && fps > 0;
+}
+
+export function rescaleSubtitleCues(
+  cues: SubtitleCue[],
+  subtitleFps: number | null | undefined,
+  videoFps: number | null | undefined,
+): SubtitleCue[] {
+  if (!validFps(subtitleFps) || !validFps(videoFps)) return cues;
+  if (Math.abs(subtitleFps - videoFps) / videoFps < 0.0005) return cues;
+  const ratio = subtitleFps / videoFps;
+  if (ratio < 0.9 || ratio > 1.1) return cues;
+  return cues.map((cue) => ({ ...cue, start: cue.start * ratio, end: cue.end * ratio }));
+}
+
 const cueCache = new Map<string, Promise<SubtitleCue[]>>();
 
 /** Fetches and parses a subtitle track once per session; failures are not
@@ -166,23 +190,30 @@ export function releaseTraits(name: string | null | undefined): ReleaseTraits {
 }
 
 function releaseScore(
-  track: { release?: string; hashMatch?: boolean },
+  track: { release?: string; hashMatch?: boolean; fps?: number },
   playing: ReleaseTraits,
+  videoFps?: number | null,
 ): number {
-  if (track.hashMatch) return 1000;
-  const traits = releaseTraits(track.release);
-  let score = 0;
-  if (playing.group && traits.group === playing.group) score += 100;
-  if (playing.source && traits.source) {
-    if (traits.source === playing.source) score += 30;
-    // Web releases and Blu-rays usually share the master's timing; an
-    // HDTV capture or a DVD does not.
-    else if (
-      (traits.source === 'web' && playing.source === 'bluray') ||
-      (traits.source === 'bluray' && playing.source === 'web')
-    ) {
-      score += 15;
+  let score = track.hashMatch ? 1000 : 0;
+  if (!track.hashMatch) {
+    const traits = releaseTraits(track.release);
+    if (playing.group && traits.group === playing.group) score += 100;
+    if (playing.source && traits.source) {
+      if (traits.source === playing.source) score += 30;
+      // Web releases and Blu-rays usually share the master's timing; an
+      // HDTV capture or a DVD does not.
+      else if (
+        (traits.source === 'web' && playing.source === 'bluray') ||
+        (traits.source === 'bluray' && playing.source === 'web')
+      ) {
+        score += 15;
+      }
     }
+  }
+  if (validFps(videoFps) && validFps(track.fps)) {
+    const difference = Math.abs(track.fps - videoFps);
+    if (difference < 0.15) score += 20;
+    else if (difference > 0.5) score -= 25;
   }
   return score;
 }
@@ -190,9 +221,12 @@ function releaseScore(
 /** Orders tracks best match first for the playing release (`releases`:
  *  its file name, then the torrent's name, which fills in what the file
  *  name leaves out). Ties keep the provider's order. */
-export function rankSubtitleTracks<T extends { release?: string; hashMatch?: boolean }>(
+export function rankSubtitleTracks<
+  T extends { release?: string; hashMatch?: boolean; fps?: number },
+>(
   tracks: T[],
   releases: (string | null | undefined)[],
+  videoFps?: number | null,
 ): T[] {
   const playing = releases.reduce<ReleaseTraits>(
     (merged, name) => {
@@ -202,7 +236,7 @@ export function rankSubtitleTracks<T extends { release?: string; hashMatch?: boo
     { group: null, source: null },
   );
   return tracks
-    .map((track, index) => ({ track, index, score: releaseScore(track, playing) }))
+    .map((track, index) => ({ track, index, score: releaseScore(track, playing, videoFps) }))
     .sort((a, b) => b.score - a.score || a.index - b.index)
     .map((entry) => entry.track);
 }

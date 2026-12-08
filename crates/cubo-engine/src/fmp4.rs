@@ -326,6 +326,43 @@ fn parse_trun_duration(body: &[u8], default_duration: u32) -> Result<u64, String
     Ok(total)
 }
 
+/// Decode time of the first audio fragment in `segment`, in seconds on the
+/// fMP4 output timeline. This only parses the already-materialized bytes; it
+/// does not change or depend on the splitter's playback state.
+pub fn audio_start_time(init: &[u8], segment: &[u8]) -> Option<f64> {
+    let moov = boxes(init).find(|(kind, _)| kind == b"moov")?.1;
+    let tracks = parse_moov(moov).ok()?;
+    let audio = tracks.iter().find(|track| !track.is_video)?;
+    let moof = boxes(segment).find(|(kind, _)| kind == b"moof")?.1;
+    for (kind, traf) in boxes(moof) {
+        if &kind != b"traf" {
+            continue;
+        }
+        let mut track_id = None;
+        let mut decode_time = None;
+        for (inner, body) in boxes(traf) {
+            match &inner {
+                b"tfhd" => {
+                    if let Ok((id, _)) = parse_tfhd(body) {
+                        track_id = Some(id);
+                    }
+                }
+                b"tfdt" => {
+                    if let Ok(time) = parse_tfdt(body) {
+                        decode_time = Some(time);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if track_id == Some(audio.id) {
+            let decode_time = decode_time?;
+            return Some(decode_time as f64 / f64::from(audio.timescale.max(1)));
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -363,5 +400,47 @@ mod tests {
     fn rejects_garbage_sizes() {
         let mut splitter = Fmp4Splitter::new();
         assert!(splitter.push(&[0, 0, 0, 2, b'f', b't', b'y', b'p']).is_err());
+    }
+
+    fn mp4_box(kind: &[u8; 4], body: Vec<u8>) -> Vec<u8> {
+        let mut out = ((body.len() + 8) as u32).to_be_bytes().to_vec();
+        out.extend_from_slice(kind);
+        out.extend_from_slice(&body);
+        out
+    }
+
+    fn track(id: u32, timescale: u32, handler: &[u8; 4]) -> Vec<u8> {
+        let mut tkhd = vec![0u8; 16];
+        tkhd[12..16].copy_from_slice(&id.to_be_bytes());
+        let mut mdhd = vec![0u8; 16];
+        mdhd[12..16].copy_from_slice(&timescale.to_be_bytes());
+        let mut hdlr = vec![0u8; 12];
+        hdlr[8..12].copy_from_slice(handler);
+        let mdia = mp4_box(b"mdia", [mp4_box(b"mdhd", mdhd), mp4_box(b"hdlr", hdlr)].concat());
+        mp4_box(b"trak", [mp4_box(b"tkhd", tkhd), mdia].concat())
+    }
+
+    fn fragment_track(id: u32, decode_time: u64) -> Vec<u8> {
+        let mut tfhd = vec![0u8; 8];
+        tfhd[4..8].copy_from_slice(&id.to_be_bytes());
+        let mut tfdt = vec![1, 0, 0, 0];
+        tfdt.extend_from_slice(&decode_time.to_be_bytes());
+        mp4_box(b"traf", [mp4_box(b"tfhd", tfhd), mp4_box(b"tfdt", tfdt)].concat())
+    }
+
+    #[test]
+    fn reads_the_first_audio_decode_time() {
+        let video = track(1, 12_800, b"vide");
+        let audio = track(2, 44_100, b"soun");
+        let init = [
+            mp4_box(b"ftyp", vec![b'i', b's', b'o', b'm', 0, 0, 0, 1]),
+            mp4_box(b"moov", [video, audio].concat()),
+        ]
+        .concat();
+        let moof = mp4_box(
+            b"moof",
+            [fragment_track(1, 768_000), fragment_track(2, 110_250)].concat(),
+        );
+        assert_eq!(audio_start_time(&init, &moof), Some(2.5));
     }
 }

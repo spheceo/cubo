@@ -35,9 +35,7 @@ export function TitlePage({ mediaType }: { mediaType: MediaType }) {
     if (message.includes('TMDB_API_KEY')) return <CatalogError message={message} />;
     return <NotFoundPage />;
   }
-  if (!details.data || (mediaType === 'tv' && episodes.isLoading)) {
-    return <TitleSkeleton />;
-  }
+  if (!details.data) return <TitleSkeleton />;
 
   return <TitleDetail details={details.data} episodes={episodes.data ?? []} />;
 }

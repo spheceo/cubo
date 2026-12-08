@@ -231,6 +231,9 @@ async fn fixture_state(
         pairing: Arc::new(PairingManager::load(root).unwrap()),
         updater: Arc::new(UpdateManager::new()),
         sessions,
+        previews: Arc::new(crate::preview::PreviewManager::new(
+            root.join("sessions").with_file_name("preview-clips"),
+        )),
     };
     (state, server)
 }

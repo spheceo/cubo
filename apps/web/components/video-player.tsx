@@ -38,7 +38,7 @@ import {
   type SectionPrefs,
 } from '@/lib/section-prefs';
 import { logoUrl } from '@cubo/core';
-import { findActiveCue, loadSubtitleCues, type SubtitleCue } from '@/lib/subtitles';
+import { findActiveCue, loadSubtitleCues, rescaleSubtitleCues, type SubtitleCue } from '@/lib/subtitles';
 import { LogoLoader } from './logo-loader';
 import { PlayerSettings } from './player-settings';
 import { isAdvancingPlayback } from '@/lib/player-readiness';
@@ -127,7 +127,10 @@ export type PlayerSubtitle = {
   src: string;
   language: string;
   label: string;
+  fps?: number;
 };
+
+export type SubtitleSyncState = 'idle' | 'syncing' | 'synced' | 'failed';
 
 export function VideoPlayer({
   fullscreenTargetRef,
@@ -147,6 +150,11 @@ export function VideoPlayer({
   onPickCaptionColor,
   subtitles,
   activeSubtitleId,
+  subtitleOffset = 0,
+  onSubtitleOffsetChange,
+  subtitleSyncState = 'idle',
+  onResyncSubtitles,
+  videoFps = null,
   initialTime = 0,
   onPlaybackProgress,
   onSeekIntent,
@@ -226,6 +234,11 @@ export function VideoPlayer({
   onPickCaptionSize: (size: CaptionSize) => void;
   subtitles: PlayerSubtitle[];
   activeSubtitleId: string | null;
+  subtitleOffset?: number;
+  onSubtitleOffsetChange?: (offset: number) => void;
+  subtitleSyncState?: SubtitleSyncState;
+  onResyncSubtitles?: () => void;
+  videoFps?: number | null;
   initialTime?: number;
   captionColor?: CaptionColor;
   onPickCaptionColor: (color: CaptionColor) => void;
@@ -390,6 +403,11 @@ export function VideoPlayer({
   /** Set by the cue-display effect; lets the cue-loading effect repaint the
    *  visible caption once even while the frame loop sleeps (video paused). */
   const refreshCueRef = useRef<() => void>(() => undefined);
+  const subtitleOffsetRef = useRef(subtitleOffset);
+  subtitleOffsetRef.current = subtitleOffset;
+  useEffect(() => {
+    refreshCueRef.current();
+  }, [subtitleOffset]);
   useEffect(() => {
     subtitleCuesRef.current = [];
     setActiveCue(null);
@@ -399,7 +417,7 @@ export function VideoPlayer({
     let cancelled = false;
     void loadSubtitleCues(track.src).then((cues) => {
       if (cancelled) return;
-      subtitleCuesRef.current = cues;
+      subtitleCuesRef.current = rescaleSubtitleCues(cues, track.fps, videoFps);
       // Repaint immediately: the frame loop sleeps while the video is
       // paused, so captions toggled on during a pause would otherwise stay
       // blank until play/seek.
@@ -408,7 +426,7 @@ export function VideoPlayer({
     return () => {
       cancelled = true;
     };
-  }, [activeSubtitleId, subtitles]);
+  }, [activeSubtitleId, subtitles, videoFps]);
 
   useEffect(() => {
     if (!activeSubtitleId) return;
@@ -417,7 +435,7 @@ export function VideoPlayer({
       const video = videoRef.current;
       const cues = subtitleCuesRef.current;
       if (!video || cues.length === 0) return;
-      const cue = findActiveCue(cues, video.currentTime);
+      const cue = findActiveCue(cues, video.currentTime - subtitleOffsetRef.current);
       setActiveCue((previous) => (previous === cue ? previous : cue));
     };
     const tick = () => {
@@ -1917,6 +1935,10 @@ export function VideoPlayer({
                     subtitles={subtitles}
                     activeSubtitleId={activeSubtitleId}
                     onPickSubtitle={onPickSubtitle}
+                    subtitleOffset={subtitleOffset}
+                    onSubtitleOffsetChange={onSubtitleOffsetChange}
+                    subtitleSyncState={subtitleSyncState}
+                    onResyncSubtitles={onResyncSubtitles}
                     captionSize={captionSize}
                     onPickCaptionSize={onPickCaptionSize}
                     captionColor={captionColor}

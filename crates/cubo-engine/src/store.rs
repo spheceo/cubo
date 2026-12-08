@@ -115,6 +115,14 @@ pub struct CacheEntry {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct SubtitleSyncRecord {
+    pub track_id: String,
+    pub offset_seconds: f64,
+    pub updated_at: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct CoreData {
     #[serde(default = "state_version")]
     pub version: u32,
@@ -128,6 +136,8 @@ pub struct CoreData {
     pub cache: CachePreferences,
     #[serde(default)]
     pub cache_entries: Vec<CacheEntry>,
+    #[serde(default)]
+    pub subtitle_syncs: std::collections::HashMap<String, SubtitleSyncRecord>,
 }
 
 impl Default for CoreData {
@@ -139,6 +149,7 @@ impl Default for CoreData {
             analytics: WatchAnalytics::default(),
             cache: CachePreferences::default(),
             cache_entries: Vec::new(),
+            subtitle_syncs: std::collections::HashMap::new(),
         }
     }
 }
@@ -222,6 +233,41 @@ impl CoreStore {
             cache: data.cache.clone(),
             cache_entries: data.cache_entries.clone(),
         }
+    }
+
+    pub async fn save_subtitle_sync(
+        &self,
+        key: String,
+        track_id: String,
+        offset_seconds: f64,
+    ) -> Result<(), String> {
+        let _writer = self.persist_lock.lock().await;
+        let mut data = self.data.lock().await;
+        data.subtitle_syncs.insert(
+            key,
+            SubtitleSyncRecord {
+                track_id,
+                offset_seconds,
+                updated_at: now_millis(),
+            },
+        );
+        if data.subtitle_syncs.len() > 200 {
+            let excess = data.subtitle_syncs.len() - 200;
+            let mut oldest: Vec<(u64, String)> = data
+                .subtitle_syncs
+                .iter()
+                .map(|(key, record)| (record.updated_at, key.clone()))
+                .collect();
+            oldest.sort_by_key(|(updated_at, _)| *updated_at);
+            for (_, key) in oldest.into_iter().take(excess) {
+                data.subtitle_syncs.remove(&key);
+            }
+        }
+        self.persist_locked(data).await
+    }
+
+    pub async fn get_subtitle_sync(&self, key: &str) -> Option<SubtitleSyncRecord> {
+        self.data.lock().await.subtitle_syncs.get(key).cloned()
     }
 
     /// Progress ticks arrive every ~10 s during playback, so this stays
@@ -739,6 +785,42 @@ mod tests {
                 .iter()
                 .any(|entry| entry.torrent_id == Some(id)));
         }
+        tokio::fs::remove_dir_all(directory).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn subtitle_syncs_persist_and_cap_at_200_entries() {
+        let (store, directory) = test_store().await;
+        store
+            .save_subtitle_sync("hash:1".into(), "track-a".into(), 2.5)
+            .await
+            .unwrap();
+        let loaded = CoreStore::load(store.path.clone()).await.unwrap();
+        let record = loaded.get_subtitle_sync("hash:1").await.unwrap();
+        assert_eq!(record.track_id, "track-a");
+        assert_eq!(record.offset_seconds, 2.5);
+
+        {
+            let mut data = store.data.lock().await;
+            for index in 0..199 {
+                data.subtitle_syncs.insert(
+                    format!("sync-{index}"),
+                    SubtitleSyncRecord {
+                        track_id: format!("track-{index}"),
+                        offset_seconds: index as f64,
+                        updated_at: index,
+                    },
+                );
+            }
+        }
+        store
+            .save_subtitle_sync("newest".into(), "track-new".into(), -1.0)
+            .await
+            .unwrap();
+        let snapshot = store.snapshot().await;
+        assert_eq!(snapshot.subtitle_syncs.len(), 200);
+        assert!(!snapshot.subtitle_syncs.contains_key("sync-0"));
+        assert!(snapshot.subtitle_syncs.contains_key("newest"));
         tokio::fs::remove_dir_all(directory).await.unwrap();
     }
 }

@@ -103,5 +103,20 @@ export function prefetchHref(href: string): void {
   const match = TITLE_HREF_RE.exec(href);
   if (!match) return;
   const mediaType = match[1] as MediaType;
-  void queryClient.prefetchQuery(tmdbQueries.details(mediaType, Number(match[2])));
+  const id = Number(match[2]);
+  void queryClient
+    .fetchQuery(tmdbQueries.details(mediaType, id))
+    .then((details) => {
+      if (!details.imdbId) return;
+      if (mediaType === 'movie') {
+        void queryClient.prefetchQuery(streamQueries.streams('movie', details.imdbId));
+        return;
+      }
+      const firstSeason = details.seasons[0]?.seasonNumber ?? 1;
+      void queryClient.prefetchQuery(tmdbQueries.season(id, firstSeason));
+      void queryClient.prefetchQuery(
+        streamQueries.streams('tv', details.imdbId, firstSeason, 1),
+      );
+    })
+    .catch(() => undefined);
 }
