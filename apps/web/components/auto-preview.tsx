@@ -9,6 +9,7 @@ import {
   closeSession,
   createSession,
   sessionMediaUrl,
+  shipClientLog,
   waitForSession,
   type LocalEngineConnection,
 } from '@/lib/local-engine';
@@ -182,11 +183,10 @@ export function AutoPreview({
         )[0];
         if (!source || cancelled) return;
 
+        const mediaKey = target ? `${choiceKey}:${target.season}:${target.episode}` : choiceKey;
         const created = await createSession(connection, {
           magnet: buildMagnet(source),
-          mediaKey: `${item.mediaType}:${item.id}${
-            target ? `:${target.season}:${target.episode}` : ''
-          }`,
+          mediaKey,
           title: item.title,
           fileIndex: source.fileIdx ?? null,
           hevc: false,
@@ -203,6 +203,12 @@ export function AutoPreview({
           releaseSession();
           return;
         }
+        shipClientLog(connection, 'info', 'preview_source_selected', {
+          media_key: mediaKey,
+          source_title: source.title,
+          filename: ready.fileName,
+          session: ready.id,
+        });
         setPreviewUrl(sessionMediaUrl(connection, ready));
       } catch {
         releaseSession();

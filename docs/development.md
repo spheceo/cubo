@@ -53,6 +53,8 @@ The installed Core logs to `~/.local/share/cubo/logs/` (`cubo.log.<date>`
 with timestamps; `boot-service.log` for `cubo persist`). The web app ships
 its own events there (`stream_selected`, `session_error`, `source_failed`,
 `source_starved`, `playback_stall`, `hls_buffer_error`, …).
+`preview_source_selected` records the catalog release, resolved file, and
+session when a preview has a source ready for direct play.
 
 Reading a stall:
 

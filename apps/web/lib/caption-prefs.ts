@@ -68,16 +68,29 @@ export function isEnglish(language: string): boolean {
   return /^en(g|-|$)/i.test(language);
 }
 
+type CaptionTrack = { id: string; language: string };
+
+function matchingTrack(tracks: CaptionTrack[], language: string | null): CaptionTrack | undefined {
+  return tracks.find((track) => track.language.toLowerCase() === language?.toLowerCase())
+    ?? tracks.find((track) => isEnglish(track.language));
+}
+
 /** Picks the track a saved preference points at: the viewer's own language
  *  first, then English, wherever either sits in the list, then anything. */
-export function preferredSubtitleId(
-  tracks: { id: string; language: string }[],
+export function preferredSubtitleId(tracks: CaptionTrack[], prefs: CaptionPrefs): string | null {
+  if (!prefs.enabled) return null;
+  return (matchingTrack(tracks, prefs.language) ?? tracks[0])?.id ?? null;
+}
+
+/** Auto-enable captions with original-language audio when the viewer's
+ *  preferred language or English is available. */
+export function defaultSubtitleId(
+  tracks: CaptionTrack[],
   prefs: CaptionPrefs,
+  foreignAudio: boolean,
+  captionsOff: boolean,
 ): string | null {
-  if (!prefs.enabled || tracks.length === 0) return null;
-  const exact =
-    prefs.language != null
-      ? tracks.find((track) => track.language.toLowerCase() === prefs.language?.toLowerCase())
-      : undefined;
-  return (exact ?? tracks.find((track) => isEnglish(track.language)) ?? tracks[0]).id;
+  if (!foreignAudio) return preferredSubtitleId(tracks, prefs);
+  if (captionsOff) return null;
+  return matchingTrack(tracks, prefs.enabled ? prefs.language : null)?.id ?? null;
 }

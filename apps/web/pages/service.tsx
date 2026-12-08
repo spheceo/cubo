@@ -13,7 +13,7 @@ import { useQueries, useQuery } from '@tanstack/react-query';
 import { useEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import { IoArrowBack } from 'react-icons/io5';
 import { ScrollRow } from '@cubo/ui';
-import { useNavigate, useParams, useSearchParams } from 'react-router';
+import { useParams, useSearchParams } from 'react-router';
 import { CatalogError } from '@/components/catalog-error';
 import { Dropdown } from '@/components/dropdown';
 import { Link } from '@/components/link';
@@ -108,7 +108,6 @@ function usePooled(
 export function ServicePage() {
   const { id } = useParams();
   const providerId = Number(id);
-  const navigate = useNavigate();
   const [params, setParams] = useSearchParams();
   const mediaType: MediaType = params.get('type') === 'movie' ? 'movie' : 'tv';
   const genreId = Number(params.get('genre')) || null;
@@ -173,12 +172,6 @@ export function ServicePage() {
     setParams(next, { preventScrollReset: true, replace: true });
   };
 
-  const back = () => {
-    const index = (window.history.state as { idx?: number } | null)?.idx ?? 0;
-    if (index > 0) navigate(-1);
-    else navigate('/');
-  };
-
   if (!loading && !provider) {
     return (
       <CatalogError
@@ -212,14 +205,14 @@ export function ServicePage() {
         ) : null}
 
         <div className="absolute inset-x-0 top-20 z-20 flex flex-wrap items-center gap-4 px-6 sm:px-10">
-          <button
-            type="button"
-            onClick={back}
-            aria-label="Back"
+          <Link
+            href="/"
+            replace
+            aria-label="Back to Home"
             className="flex h-10 w-10 cursor-pointer items-center justify-center rounded-full border border-white/10 bg-white/10 backdrop-blur-sm transition-colors hover:bg-white/20"
           >
             <IoArrowBack size={18} />
-          </button>
+          </Link>
           <h1 className="sr-only">{provider?.name ?? ''}</h1>
           {provider ? (
             <ServiceSwitcher

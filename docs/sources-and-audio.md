@@ -3,10 +3,10 @@
 ## Remembering sources
 
 Successful playback remembers the exact torrent and file per movie/episode
-(`source-affinity.ts`). Reopening tries that source while alternatives load
-in parallel. Seeder-count changes alone must not switch releases; a better
-quality tier does. Only a remembered top-tier (1080p) source starts before
-Torrentio answers. A lower one waits for the list and leads only if nothing
+in that browser (`source-affinity.ts`). Reopening tries that source while
+alternatives load in parallel. Seeder-count changes alone must not switch
+releases; a better quality tier does. Only a remembered top-tier (1080p)
+source starts before Torrentio answers. A lower one waits for the list and leads only if nothing
 ranks in a better tier, so a 480p that won one race is not replayed forever. Failed
 sources are forgotten and excluded from further automatic attempts in the
 same session; an explicit retry resets that exclusion.
@@ -34,8 +34,15 @@ source of its quality tier, ahead of pack, size and direct-play preferences
   direct-play precedence within the established quality tiers.
 - Foreign-script titles (Cyrillic, CJK, …) and Russian voice-over studios
   are dubs for other-language originals unless the release says it carries
-  the original track; Chinese burned-in caption markers (中英双字 …) are
-  hardsubs. A 🇬🇧 flag beside other flags proves nothing.
+  the original track. A 🇬🇧 flag beside other flags proves nothing.
+- Caption labels such as `CHS&ENG` and `中英双字` identify likely Chinese
+  hard subs unless the release explicitly labels them as removable. Explicit
+  hard-sub tags such as `HC` and `Hardcoded Subs` take precedence over
+  audio-language hints in both original and English-dub mode.
+- Automatic playback and previews skip RiffTrax releases and releases marked
+  commentary-only or audio-description-only, including remembered sources.
+  RiffTrax can make its English commentary the default even when it also
+  includes the feature soundtrack.
 
 ## Original audio or English dub
 
@@ -44,6 +51,10 @@ whether to watch the original (with English subtitles, the default) or an
 English dub. The prompt only appears when an English-audio source exists
 (`lib/audio-choice.ts`).
 
+- While listening to non-English audio, captions default to English where
+  available and respect a saved caption language or the title's captions-off
+  setting. If none of those languages is available, the viewer can still
+  choose from the available tracks.
 - The choice drives ranking (dub mode prefers named English audio such as
   "GER-ENG", then 🇬🇧 flags that subtitles don't explain, then unlabelled
   DUAL/MULTI releases) and is sent to Core as `audioLanguage`.

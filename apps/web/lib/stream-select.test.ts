@@ -6,6 +6,7 @@ import {
   collectionPackRank,
   isAutomaticSource,
   isOversizedStream,
+  rankPreviewStreams,
   rankStreams,
   seasonPackRank,
   streamSizeBytes,
@@ -49,6 +50,19 @@ test('direct-play still beats remux for the same kind of release', () => {
     rankStreams([single, direct], { transcode: true, hevc: false }, null, episode)[0],
     direct,
   );
+});
+
+test('automatic playback skips releases labeled as commentary or description editions', () => {
+  const riffTrax = {
+    ...single,
+    title: 'The Hunger Games (2012) RiffTrax triple audio 720p.10bit.BluRay.x265.HEVC-budgetbits\nMulti Audio / 🇬🇧',
+  };
+  assert.equal(isAutomaticSource(riffTrax, 'en'), false);
+  assert.equal(isAutomaticSource(riffTrax, null), false);
+  assert.equal(isAutomaticSource(riffTrax, { dub: 'en', original: 'de' }), false);
+  assert.equal(isAutomaticSource({ ...single, filename: 'Movie_Commentary_Only.mp4' }, 'en'), false);
+  assert.equal(isAutomaticSource({ ...single, title: 'Movie [Audio-Description-Only]' }, 'en'), false);
+  assert.equal(isAutomaticSource({ ...single, title: 'Movie BluRay with Director Commentary' }, 'en'), true);
 });
 
 test('a named dub loses to original-language audio even with a UK flag and direct-play', () => {
@@ -214,6 +228,33 @@ test('a Russian voice-over release is a dub even with a UK flag', () => {
 test('Chinese burned-in caption rips never auto-play', () => {
   assert.equal(isAutomaticSource(chineseHardsub, 'en'), false);
   assert.equal(isAutomaticSource(chineseHardsub, 'zh'), false);
+});
+
+test('Nocturne previews skip the CHS&ENG release recorded by Core', () => {
+  const hardSubbed = {
+    ...single,
+    infoHash: 'xingfan',
+    title: 'Nocturne S01E01 1080p 🇬🇧',
+    filename: '夜曲.Nocturne.S01E01.1080p.CHS&ENG.www.xingfan.cc.mp4',
+  };
+  const clean = {
+    ...single,
+    title: 'Nocturne S01E01 1080p',
+    filename: 'Nocturne.S01E01.1080p.mp4',
+  };
+  assert.deepEqual(rankPreviewStreams([hardSubbed, clean], 'en'), [clean]);
+  assert.equal(isAutomaticSource(hardSubbed, 'zh'), false);
+  assert.equal(isAutomaticSource(hardSubbed, { dub: 'en', original: 'zh' }), false);
+});
+
+test('explicit hard-sub labels are excluded and removable subtitles are eligible', () => {
+  for (const title of ['Show_1080p_HC_ENGLISH', 'Show.Hardcoded.Subs.SoftSubs', 'Show.ENG+CHT', 'Show.KORSUB']) {
+    assert.equal(isAutomaticSource({ ...single, title }, 'en'), false, title);
+  }
+  assert.equal(isAutomaticSource({ ...single, title: 'Show.1080p.CHS&ENG.SoftSubs' }, 'en'), true);
+  const mandarin = { ...single, title: 'Show.Mandarin.WEB-DL.CHS&ENG.SoftSubs\n🇬🇧' };
+  assert.equal(isAutomaticSource({ ...mandarin, title: 'Show.Mandarin.WEB-DL.CHS&ENG.SoftSubs' }, 'zh'), true);
+  assert.equal(isAutomaticSource(mandarin, { dub: 'en', original: 'zh' }), false);
 });
 
 test('a foreign pack that carries the original track stays eligible, below clean releases', () => {

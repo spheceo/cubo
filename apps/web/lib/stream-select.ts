@@ -41,13 +41,15 @@ const SUBTITLE_MENTION_RE =
 /** Named dubs (DUBLADO = Portuguese dubbed, etc.). Checked before flags —
  *  Torrentio often stamps 🇬🇧 on a dub because English subs are present. */
 const DUBBED_AUDIO_RE = /\b(?:dublado|dublada|dublagem|dubbed|dubbing)\b/i;
-/** Releases with subtitles burned into the picture (SUBBED/PLSUBBED, HC,
- *  KORSUB, VOSTFR, "napisy" …). No player setting can remove them, so they
- *  rank with the dubs — last. Soft-sub markers like MULTiSUBS stay fine. */
-const HARDSUB_RE = /\b(?:hc|hard[ ._-]?subs?|\w*subbed|korsubs?|vostfr|napisy)\b/i;
-/** Chinese release sites burn in their subtitle tracks and say so in the
- *  name: 中英双字 (Chinese + English captions), 中字, 简/繁中, 内嵌. */
-const CJK_HARDSUB_RE = /中英|双字|雙字|中字|[简繁][中体體]|内嵌|內嵌/;
+/** Release tags for subtitles burned into the picture. Underscores are
+ *  separators too, as in `Show_1080p_HC_ENGLISH`. */
+const HARDSUB_RE =
+  /(?:^|[\W_])(?:hc(?:[ ._-]*subs?)?|(?:hard(?:coded)?|burn(?:ed|t)[ ._-]*in)[ ._-]*sub(?:title)?s?|[a-z]*subbed|korsubs?|vostfr|napisy)(?=$|[\W_])/i;
+const CJK_HARDSUB_RE = /内嵌|內嵌|硬字幕/;
+const CJK_CAPTION_RE = /中英|双字|雙字|中字|[简簡繁][中体體]/;
+// The xingfan Nocturne previews used CHS&ENG for Chinese/English captions.
+const CJK_DUAL_CAPTION_RE = /(^|[\W_])(?:ch[st][ ._-]*[&+][ ._-]*eng|eng[ ._-]*[&+][ ._-]*ch[st])(?=$|[\W_])/gi;
+const SOFT_SUB_RE = /(?:^|[\W_])soft[ ._-]*sub(?:title)?s?(?=$|[\W_])|外挂|外掛|内封|內封/i;
 
 /** Scripts that mark a release made for another audience, and the
  *  languages written in each. A title in Cyrillic or Chinese is a Russian
@@ -87,6 +89,11 @@ const CAPTURED_RELEASE_RE =
  *  never an automatic pick. */
 const STEREO_3D_RE =
   /\b(?:3d|(?:half|full|h)?[ ._-]?sbs|(?:half|full|h)[ ._-]?ou|(?:half|full|h)?[ ._-]?tab|mvc)\b/i;
+
+/** RiffTrax releases can default to commentary even when they also carry
+ *  the feature soundtrack and Torrentio labels them English. */
+const ALTERNATE_SOUNDTRACK_RE =
+  /(?:^|[\W_])(?:rifftrax|(?:commentary|audio[ ._-]+description)[ ._-]+only)(?=$|[\W_])/i;
 
 /** Torrentio marks stream languages with country-flag emoji — a far stronger
  *  dub signal than release-name tokens, since English-original releases
@@ -178,11 +185,8 @@ export type AudioTarget = string | null | { dub: string; original: string | null
  *  2 = an unlabelled dual/multi-audio release, 3 = original audio only or
  *  another audience's release. Core picks the dub track inside the file and
  *  falls back to the original when the guess was wrong. */
-function dubLanguageRank(stream: Stream, dub: string, original: string | null): number {
-  const hint = `${stream.name} ${stream.title} ${stream.filename ?? ''}`;
-  if (HARDSUB_RE.test(hint) || CJK_HARDSUB_RE.test(hint)) return 3;
+function dubLanguageRank(hint: string, spoken: string, dub: string, original: string | null): number {
   if (isForeignRelease(hint, dub)) return 3;
-  const spoken = hint.replace(SUBTITLE_MENTION_RE, ' ');
   const dubHint = AUDIO_LANGUAGE_HINTS.find(([code]) => code === dub)?.[1];
   if (dubHint?.test(spoken)) return 0;
 
@@ -201,13 +205,15 @@ function dubLanguageRank(stream: Stream, dub: string, original: string | null): 
 }
 
 function audioLanguageRank(stream: Stream, target: AudioTarget): number {
+  const release = streamHint(stream);
+  if (HARDSUB_RE.test(release) || CJK_HARDSUB_RE.test(release)) return 3;
+  const hint = release.replace(CJK_DUAL_CAPTION_RE, '$1 ');
+  if ((CJK_CAPTION_RE.test(release) || hint !== release) && !SOFT_SUB_RE.test(release)) return 3;
   if (target !== null && typeof target === 'object') {
-    return dubLanguageRank(stream, target.dub.toLowerCase(), target.original?.toLowerCase() ?? null);
+    const spoken = hint.replace(SUBTITLE_MENTION_RE, ' ');
+    return dubLanguageRank(release, spoken, target.dub.toLowerCase(), target.original?.toLowerCase() ?? null);
   }
   const nativeLanguage = target;
-  const hint = `${stream.name} ${stream.title} ${stream.filename ?? ''}`;
-  // Burned-in subtitles ruin a release regardless of its audio language.
-  if (HARDSUB_RE.test(hint) || CJK_HARDSUB_RE.test(hint)) return 3;
   if (DUBBED_AUDIO_RE.test(hint)) return 3;
   if (!nativeLanguage) return 1;
   const native = nativeLanguage.toLowerCase();
@@ -426,12 +432,12 @@ export function streamKey(stream: Stream): string {
   return `${stream.infoHash}:${stream.fileIdx ?? 'auto'}`;
 }
 
-/** Automatic fallback must not silently change the title's audio language
- * or replace a proper release with a cinema capture or 3D encode. Unknown audio remains
- * eligible: most original-language releases do not label their language. */
+/** Automatic playback needs the feature soundtrack and a proper flat-picture
+ * release. Untagged audio is eligible because most releases omit the language. */
 export function isAutomaticSource(stream: Stream, nativeLanguage: AudioTarget): boolean {
   return !isOversizedStream(stream)
     && capturedReleaseRank(stream) === 0
     && stereo3dRank(stream) === 0
+    && !ALTERNATE_SOUNDTRACK_RE.test(streamHint(stream))
     && audioLanguageRank(stream, nativeLanguage) < 3;
 }

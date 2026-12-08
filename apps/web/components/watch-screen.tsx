@@ -61,6 +61,7 @@ import {
 } from '@/lib/local-engine';
 import { supportsHevcRemux } from '@/lib/media-compatibility';
 import {
+  defaultSubtitleId,
   isEnglish,
   loadCaptionPrefs,
   preferredSubtitleId,
@@ -318,7 +319,7 @@ export function WatchScreen({
   // (English unless the viewer keeps captions in another language).
   const listeningLanguage =
     playingAudio?.language ?? sessionAudioLanguage(audioTargetFor(audioChoice, originalLanguage));
-  const foreignAudio = listeningLanguage != null && listeningLanguage.toLowerCase() !== DUB_LANGUAGE;
+  const foreignAudio = listeningLanguage != null && !isEnglish(listeningLanguage);
 
   const pickSubtitle = useCallback(
     (id: string | null) => {
@@ -349,13 +350,10 @@ export function WatchScreen({
   // language) unless they switched them off for this title.
   useEffect(() => {
     if (subtitleTracks.length === 0) return;
+    const captionsOff = loadCaptionsOff(mediaType, mediaId);
     setActiveSubtitleId((current) => {
       if (current != null && subtitleTracks.some((track) => track.id === current)) return current;
-      if (foreignAudio && !loadCaptionsOff(mediaType, mediaId)) {
-        const language = captionPrefs.enabled && captionPrefs.language ? captionPrefs.language : DUB_LANGUAGE;
-        return preferredSubtitleId(subtitleTracks, { ...captionPrefs, enabled: true, language });
-      }
-      return preferredSubtitleId(subtitleTracks, captionPrefs);
+      return defaultSubtitleId(subtitleTracks, captionPrefs, foreignAudio, captionsOff);
     });
     // Only re-apply when a new title's track list lands or the audio changes.
     // eslint-disable-next-line react-hooks/exhaustive-deps -- captionPrefs intentionally read once per list
@@ -851,7 +849,7 @@ export function WatchScreen({
     rememberableRef.current = !dubMissing;
     setAudioNotice(
       dubMissing
-        ? `No English audio in this release. Playing ${languageName(originalLanguage) ?? 'the original'} with English subtitles.`
+        ? `English audio is unavailable in this release. Playing ${languageName(originalLanguage) ?? 'the original'}.`
         : null,
     );
     shipClientLog(connection, 'info', 'stream_selected', {
@@ -1397,13 +1395,13 @@ export function WatchScreen({
     [],
   );
 
-  // Back means "leave the player" — the page the viewer was on before
-  // playback, never the previous episode (episode hops don't touch the
-  // recorded origin). Falls back to the title's info page when the session
-  // started directly on a watch URL.
+  // Back leaves playback for Home from a service catalogue, or returns to
+  // the recorded origin from other pages. Direct watch links go to title info.
   const goBack = useCallback(() => {
     void finishPlayback().finally(() => {
-      navigate(watchOrigin() ?? backHref);
+      const origin = watchOrigin();
+      if (origin?.startsWith('/services/')) navigate('/', { replace: true });
+      else navigate(origin ?? backHref);
       resetWindowScroll();
       requestAnimationFrame(resetWindowScroll);
     });

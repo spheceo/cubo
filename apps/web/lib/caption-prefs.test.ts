@@ -1,6 +1,6 @@
 import { strict as assert } from 'node:assert';
 import { test } from 'node:test';
-import { preferredSubtitleId, type CaptionPrefs } from './caption-prefs';
+import { defaultSubtitleId, preferredSubtitleId, type CaptionPrefs } from './caption-prefs';
 
 const prefs = (language: string | null): CaptionPrefs => ({ enabled: true, language, size: 'medium', color: 'white' });
 const tracks = ['ar', 'bg', 'cs', 'da', 'de', 'el', 'eng', 'es'].map((language) => ({ id: language, language }));
@@ -20,4 +20,17 @@ test('a saved language this title lacks falls back to English, then the first tr
 
 test('captions off picks nothing', () => {
   assert.equal(preferredSubtitleId(tracks, { ...prefs(null), enabled: false }), null);
+});
+
+test('original-language audio defaults to English captions when available', () => {
+  const captionsOff = { ...prefs('de'), enabled: false };
+  assert.equal(defaultSubtitleId(tracks, captionsOff, true, false), 'eng');
+  assert.equal(defaultSubtitleId(tracks.filter((track) => track.id !== 'eng'), captionsOff, true, false), null);
+  assert.equal(defaultSubtitleId(tracks, captionsOff, false, false), null);
+});
+
+test('original-language captions respect the viewer’s saved choice', () => {
+  assert.equal(defaultSubtitleId(tracks, prefs('de'), true, false), 'de');
+  assert.equal(defaultSubtitleId(tracks, prefs('de'), true, true), null);
+  assert.equal(defaultSubtitleId(tracks, prefs('de'), false, true), 'de');
 });

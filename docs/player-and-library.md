@@ -130,6 +130,8 @@
 
 ## Library and browsing
 
+- Back on a service catalogue goes to Home. The player's Back button also
+  goes to Home when playback started from a service catalogue.
 - Continue Watching (`continueWatchingEntries` in `lib/library.ts`) has
   one card per title, from the last episode touched. An unfinished
   episode resumes. A finished one moves the card on to the next aired
