@@ -39,8 +39,11 @@ source of its quality tier, ahead of pack, size and direct-play preferences
   hard subs unless the release explicitly labels them as removable. Explicit
   hard-sub tags such as `HC` and `Hardcoded Subs` take precedence over
   audio-language hints in both original and English-dub mode.
+- Audio-described and sign-language releases are never offered, not even in
+  the source list (`isAccessibilityRelease`). A bare `AD`, `ASL` or `Signed`
+  only counts as a bracketed tag, so titles such as "Ad Astra" stay.
 - Automatic playback and previews skip RiffTrax releases and releases marked
-  commentary-only or audio-description-only, including remembered sources.
+  commentary-only, including remembered sources.
   RiffTrax can make its English commentary the default even when it also
   includes the feature soundtrack.
 

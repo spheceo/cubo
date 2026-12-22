@@ -37,23 +37,33 @@ const PIECE_BYTES: u32 = 256 * 1024;
 const BUFFER_AHEAD: f64 = 60.0;
 const HEARTBEAT_EVERY: Duration = Duration::from_secs(2);
 
-fn env_f64(name: &str, default: f64) -> f64 {
+pub(crate) fn env_f64(name: &str, default: f64) -> f64 {
     std::env::var(name)
         .ok()
         .and_then(|value| value.parse().ok())
         .unwrap_or(default)
 }
 
-struct Torrent {
-    magnet: String,
+pub(crate) struct Torrent {
+    pub(crate) magnet: String,
 }
 
 async fn seed(seeder: &Arc<Session>, content: &Path, name: &str, upload_kbps: u32) -> Torrent {
+    seed_with_pieces(seeder, content, name, upload_kbps, PIECE_BYTES).await
+}
+
+pub(crate) async fn seed_with_pieces(
+    seeder: &Arc<Session>,
+    content: &Path,
+    name: &str,
+    upload_kbps: u32,
+    piece_bytes: u32,
+) -> Torrent {
     let torrent = create_torrent(
         content,
         CreateTorrentOptions {
             name: Some(name),
-            piece_length: Some(PIECE_BYTES),
+            piece_length: Some(piece_bytes),
             ..Default::default()
         },
         &BlockingSpawner::new(2),
@@ -127,14 +137,14 @@ struct Report {
     remux_restarts: u64,
 }
 
-struct Client {
-    http: reqwest::Client,
+pub(crate) struct Client {
+    pub(crate) http: reqwest::Client,
     base: String,
     token: String,
 }
 
 impl Client {
-    fn new(core: &TestCore) -> Self {
+    pub(crate) fn new(core: &TestCore) -> Self {
         Self {
             http: reqwest::Client::builder()
                 .timeout(Duration::from_secs(90))
@@ -145,7 +155,7 @@ impl Client {
         }
     }
 
-    async fn json(&self, method: reqwest::Method, path: &str, body: Option<Value>) -> (u16, Value) {
+    pub(crate) async fn json(&self, method: reqwest::Method, path: &str, body: Option<Value>) -> (u16, Value) {
         let mut request = self
             .http
             .request(method, format!("{}{path}", self.base))
@@ -159,7 +169,7 @@ impl Client {
         (status, value)
     }
 
-    fn media_url(&self, session: &str, file: &str) -> String {
+    pub(crate) fn media_url(&self, session: &str, file: &str) -> String {
         format!("{}/v1/sessions/{session}/{file}?token={}", self.base, self.token)
     }
 }
@@ -372,7 +382,7 @@ async fn play<F, Fut>(
     report.media_seconds = duration - episode.resume;
 }
 
-fn playlist_starts(text: &str) -> Vec<f64> {
+pub(crate) fn playlist_starts(text: &str) -> Vec<f64> {
     let mut starts = Vec::new();
     let mut at = 0.0;
     for line in text.lines() {
@@ -771,7 +781,7 @@ async fn browser_lab() {
 }
 
 /// A local seeder on loopback with DHT and trackers off.
-async fn loopback_seeder(root: &Path) -> Arc<Session> {
+pub(crate) async fn loopback_seeder(root: &Path) -> Arc<Session> {
     Session::new_with_opts(
         root.to_path_buf(),
         SessionOptions {
@@ -790,7 +800,7 @@ async fn loopback_seeder(root: &Path) -> Arc<Session> {
     .unwrap()
 }
 
-async fn open_session(client: &Client, body: Value) -> (Value, Duration) {
+pub(crate) async fn open_session(client: &Client, body: Value) -> (Value, Duration) {
     let started = Instant::now();
     let (status, created) = client.json(reqwest::Method::POST, "/v1/sessions", Some(body)).await;
     assert_eq!(status, 201, "create session: {created}");
@@ -1050,5 +1060,69 @@ async fn playlist_ends_where_the_picture_ends() {
     let times = fragment_times(&init, &segment, OUTPUT_TS_OFFSET);
     let end = times.iter().map(|(_, end)| *end).fold(0.0f64, f64::max);
     assert!((end - duration).abs() < 0.5, "last segment ends at {end}, playlist at {duration}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Readers waiting for pieces must not stop pieces from arriving. rqbit
+/// used to hold one of its 8 disk-work permits for a stream's whole life,
+/// and writing a received chunk needs one too: with 8 readers waiting (a
+/// source race probing three files, plus prefetch and previews) nothing
+/// could be written, so nobody's piece ever completed until a probe hit
+/// its 15 s timeout and let go.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn many_waiting_readers_do_not_starve_the_download() {
+    let Some(movie_fixture) = fixture_mp4(120) else {
+        eprintln!("skipping: needs ffmpeg on PATH");
+        return;
+    };
+    const READERS: u64 = 12;
+    let root = std::env::temp_dir().join(format!("cubo-readers-{}", uuid::Uuid::new_v4()));
+    let seed_root = root.join("seed");
+    std::fs::create_dir_all(&seed_root).unwrap();
+    let movie = seed_root.join("Movie.2026.mp4");
+    // Padding after the movie: enough missing pieces that every reader
+    // waits on its own while the seeder is still sending.
+    let mut content = std::fs::read(movie_fixture).unwrap();
+    let padding: Vec<u8> = (0..24 * 1024 * 1024u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8).collect();
+    content.extend_from_slice(&(padding.len() as u32 + 8).to_be_bytes());
+    content.extend_from_slice(b"free");
+    content.extend_from_slice(&padding);
+    std::fs::write(&movie, &content).unwrap();
+    let seeder = loopback_seeder(&seed_root).await;
+    let torrent = seed(&seeder, &movie, "Movie.2026.mp4", 4096).await;
+    let peer = seeder.listen_addr().unwrap();
+    let core = spawn_test_core(&root.join("core"), 4 * 1024 * 1024 * 1024).await;
+    let client = Client::new(&core);
+    let (ready, _) = open_session(
+        &client,
+        json!({ "magnet": torrent.magnet, "peers": [peer], "hevc": false, "native": true }),
+    )
+    .await;
+    let url = client.media_url(ready["id"].as_str().unwrap(), "stream");
+
+    let started = Instant::now();
+    let length = content.len() as u64;
+    let readers = (0..READERS).map(|reader| {
+        let http = client.http.clone();
+        let url = url.clone();
+        let start = length - (reader + 1) * 1024 * 1024;
+        async move {
+            let response = http
+                .get(url)
+                .header("range", format!("bytes={start}-{}", start + 65_535))
+                .send()
+                .await
+                .expect("stream request");
+            assert_eq!(response.status().as_u16(), 206);
+            (start, response.bytes().await.expect("stream body"))
+        }
+    });
+    let done = tokio::time::timeout(Duration::from_secs(20), futures_util::future::join_all(readers))
+        .await
+        .expect("waiting readers starved the download");
+    for (start, bytes) in done {
+        assert_eq!(&bytes[..], &content[start as usize..start as usize + 65_536]);
+    }
+    eprintln!("{READERS} waiting readers served in {:?}", started.elapsed());
     let _ = std::fs::remove_dir_all(&root);
 }

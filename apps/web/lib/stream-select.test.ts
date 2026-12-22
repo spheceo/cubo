@@ -4,6 +4,7 @@ import type { Stream } from '@cubo/core';
 import {
   AUTO_PLAY_MAX_BYTES,
   collectionPackRank,
+  isAccessibilityRelease,
   isAutomaticSource,
   isOversizedStream,
   rankFastPreviewStreams,
@@ -64,6 +65,37 @@ test('automatic playback skips releases labeled as commentary or description edi
   assert.equal(isAutomaticSource({ ...single, filename: 'Movie_Commentary_Only.mp4' }, 'en'), false);
   assert.equal(isAutomaticSource({ ...single, title: 'Movie [Audio-Description-Only]' }, 'en'), false);
   assert.equal(isAutomaticSource({ ...single, title: 'Movie BluRay with Director Commentary' }, 'en'), true);
+});
+
+test('audio-described and signed releases are never offered', () => {
+  const described = [
+    'Ted Lasso S01E04 1080p ATVP WEB-DL with Audio Description-Kitsune',
+    'The.Traitors.US.S05E01.with.Audio.Description.1080p.WEB-DL',
+    'The Last of Us S01E05 1080p MAX WEB-DL with ASL-Kitsune',
+    'Show S01E01 1080p [AD] WEB-DL',
+    'Movie.2024.Audio.Described.1080p.WEB',
+    'Movie 2024 Descriptive Audio 1080p',
+    'Doctor.Who.S14E01.BSL.1080p.iP.WEB-DL',
+    'Movie 2023 American Sign Language 1080p',
+    'Show S02E03 (Signed) 720p HDTV',
+  ];
+  for (const title of described) {
+    assert.equal(isAccessibilityRelease({ ...single, title }), true, title);
+    assert.equal(isAutomaticSource({ ...single, title }, 'en'), false, title);
+    assert.equal(isAutomaticSource({ ...single, title }, { dub: 'en', original: 'ko' }), false, title);
+  }
+  const plain = [
+    'Ad Astra 2019 1080p BluRay x264',
+    'Signs 2002 1080p BluRay x265',
+    'Signed Sealed Delivered S01E01 1080p WEB',
+    'The Sign of the Cross 1932 720p',
+    'Rosemary Kennedy-ASLAN 1080p WEB',
+    'Movie 2024 1080p WEB-DL DDP5.1 SDH-GROUP',
+    'The Description of Audio 1080p',
+  ];
+  for (const title of plain) {
+    assert.equal(isAccessibilityRelease({ ...single, title }), false, title);
+  }
 });
 
 test('a named dub loses to original-language audio even with a UK flag and direct-play', () => {

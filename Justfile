@@ -61,6 +61,11 @@ test:
 soak:
     cargo test -p cubo-engine --release playback_soak -- --ignored --nocapture
 
+# Click-to-picture benchmark: real Core, slow distant peers, source race
+# (see startup_bench.rs). Needs 1-2 GB in TMPDIR.
+bench-startup:
+    cargo test -p cubo-engine --release startup_bench -- --ignored --nocapture
+
 # Cubo Player.app (macOS, Apple Silicon) in target/player
 player-app:
     scripts/player-app.sh

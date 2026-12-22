@@ -16,6 +16,8 @@ pub mod segment_plan;
 pub mod session;
 #[cfg(test)]
 mod soak_tests;
+#[cfg(test)]
+mod startup_bench;
 pub mod store;
 pub mod subtitle_sync;
 pub mod system;

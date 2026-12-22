@@ -1016,7 +1016,12 @@ impl Session {
                         }
                     }
                 },
-                Some(Ok((live, checked))) = futs.next(), if !futs.is_empty() => {
+                // Cubo: match every result. With `Some(Ok(..))` as the pattern a
+                // failed handshake disabled this branch until the next
+                // accept, leaving the other peers unanswered, and with the
+                // pending list full select! had no branch left and panicked.
+                Some(result) = futs.next(), if !futs.is_empty() => {
+                    let Ok((live, checked)) = result else { continue };
                     let (addr, kind) = (checked.addr, checked.kind);
                     if let Err(e) = live.add_incoming_peer(checked) {
                         warn!(?addr, ?kind, "error handing over incoming connection: {e:#}");

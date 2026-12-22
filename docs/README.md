@@ -9,4 +9,6 @@ area; [AGENTS.md](../AGENTS.md) only summarizes the hard rules.
 - [storage.md](storage.md) — cache and eviction
 - [security.md](security.md) — security model
 - [releases.md](releases.md) — shipping releases
+- [handoff-startup-and-sources.md](handoff-startup-and-sources.md) — work in
+  progress: startup speed, unwanted releases, subtitle sync
 - [development.md](development.md) — repo map, tooling, debugging
