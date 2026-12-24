@@ -59,6 +59,15 @@ impl StreamState {
         if self.position >= self.file_len { 0..0 } else { window }
     }
 
+    fn ahead(&self, lengths: &Lengths) -> std::ops::Range<u32> {
+        let piece_length = lengths.default_piece_length() as u64;
+        let start = (self.file_abs_offset + self.position) / piece_length;
+        let end = (self.file_abs_offset + self.file_len).div_ceil(piece_length);
+        #[allow(clippy::cast_possible_truncation)]
+        let range = start as u32..end as u32;
+        range
+    }
+
     fn queue<'a>(&self, lengths: &'a Lengths) -> impl Iterator<Item = ValidPieceIndex> + use<'a> {
         let start = self.file_abs_offset + self.position;
         let end = (start + PER_STREAM_BUF_DEFAULT).min(self.file_abs_offset + self.file_len);
@@ -126,6 +135,11 @@ impl TorrentStreams {
         let mut windows: Vec<_> = self.streams.iter().map(|s| s.urgent(lengths)).collect();
         windows.shuffle(&mut rand::rng());
         windows
+    }
+
+    /// Everything from each open stream's position to the end of its file.
+    pub(crate) fn ahead(&self, lengths: &Lengths) -> Vec<std::ops::Range<u32>> {
+        self.streams.iter().map(|s| s.ahead(lengths)).collect()
     }
 
     pub(crate) fn wake_streams_on_piece_completed(

@@ -6,9 +6,10 @@
  * ranking. Core fetches only metadata and the file header, then parks the
  * torrent, so a wrong guess costs a few megabytes.
  */
-import type { MediaType, Stream } from '@cubo/core';
+import type { LibraryItem, MediaType, Stream } from '@cubo/core';
 import { buildMagnet, prefetchSource, type LocalEngineConnection } from './local-engine';
 import { playbackKey } from './library';
+import { loadPlayhead, playheadOf, resumeForSource, resumeSeconds } from './playhead';
 import { supportsHevcRemux } from './media-compatibility';
 import { loadShowSource, loadSource, preferContinuity, preferSource } from './source-affinity';
 import { fetchStreams } from './stream-cache';
@@ -32,6 +33,9 @@ export interface PrefetchTarget {
   episode?: number | null;
   /** The release the show's last episode played from (episodes only). */
   continuity?: Stream | null;
+  /** The library's row for this very title or episode: if it was left
+   *  part-way, that is where the warm-up fetches. */
+  watched?: LibraryItem | null;
 }
 
 /** Automatic playback order for a title: eligible sources best first, the
@@ -90,11 +94,14 @@ export async function prefetchTitle(
   const continuity = target.mediaType === 'tv' ? loadShowSource(target.mediaId) : null;
   const choice = rankForPlayback(found, loadSource(key), connection, { ...target, audio, continuity })[0];
   if (!choice) return;
+  const local = loadPlayhead(key);
+  const resume = resumeSeconds(local, target.watched ? playheadOf(target.watched) : null);
   prefetchSource(connection, {
     magnet: buildMagnet(choice),
     mediaKey: key,
     title: target.title,
     fileIndex: choice.fileIdx ?? null,
     hevc: supportsHevcRemux(),
+    resumeSeconds: resumeForSource(resume, local?.infoHash, choice.infoHash),
   });
 }

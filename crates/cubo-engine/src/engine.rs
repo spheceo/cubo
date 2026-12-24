@@ -46,6 +46,7 @@ use crate::system;
 use crate::transcode::{
     align_credits_to_chapters, align_intro_to_chapters, chapter_sections, chapter_skip_segments, SkipSegment, TranscodeManager,
 };
+use crate::trim;
 use crate::update::UpdateManager;
 
 /// The installed Core (release builds, `cubo persist`) always owns 8765.
@@ -1574,15 +1575,45 @@ async fn runtime_watchdog() {
     }
 }
 
+/// How often to look for titles that have settled and can shrink.
+const TRIM_EVERY: Duration = Duration::from_secs(10 * 60);
+
 async fn cache_maintenance_loop(state: BridgeState) {
+    // Not right away: whoever just started Core wants to watch something.
+    let mut trim_at = tokio::time::Instant::now() + Duration::from_secs(60);
     loop {
         tokio::time::sleep(Duration::from_secs(5)).await;
+        if tokio::time::Instant::now() >= trim_at {
+            trim_settled(&state, store::now_millis()).await;
+            trim_at = tokio::time::Instant::now() + TRIM_EVERY;
+        }
         if let Err(error) = enforce_cache_limit(&state).await {
             tracing::warn!(target: "engine", error = %error, "cache maintenance failed");
         }
         if let Err(error) = apply_download_window(&state).await {
             tracing::warn!(target: "engine", error = %error, "download window failed");
         }
+    }
+}
+
+/// Shrinks titles nobody has watched for a while to what is still needed of
+/// them (see `trim`), without waiting for the budget to run out.
+async fn trim_settled(state: &BridgeState, now: u64) {
+    let _cache_operation = state.cache_swap.read().await;
+    let data = state.store.snapshot().await;
+    let unfinished = cache::unfinished_keys(&data.history, now);
+    for entry in &data.cache_entries {
+        let Some(key) = entry.media_key.as_deref() else {
+            continue;
+        };
+        state
+            .sessions
+            .trim(&entry.info_hash, &entry.files, |file, only| {
+                trim::item_for_file(&data.history, key, only, file)
+                    .filter(|item| now.saturating_sub(item.last_watched_at) >= trim::SETTLED_MS)
+                    .map(|item| trim::need_of(item, &unfinished))
+            })
+            .await;
     }
 }
 
@@ -1608,7 +1639,8 @@ async fn enforce_cache_limit(state: &BridgeState) -> Result<(), String> {
     // unless the volume is about to run out. A closed session's file is
     // otherwise ordinary cache.
     let live = state.sessions.open_info_hashes();
-    let unfinished = cache::unfinished_keys(&state.store.snapshot().await.history, store::now_millis());
+    let history = state.store.snapshot().await.history;
+    let unfinished = cache::unfinished_keys(&history, store::now_millis());
     let is_unfinished = |entry: &store::CacheEntry| {
         entry.media_key.as_ref().is_some_and(|key| unfinished.contains(key))
     };
@@ -1616,6 +1648,34 @@ async fn enforce_cache_limit(state: &BridgeState) -> Result<(), String> {
     let mut deleted_files: Vec<String> = Vec::new();
     let mut entries = snapshot.cache_entries;
     entries.sort_by_key(|entry| (is_unfinished(entry), entry.last_accessed_at));
+
+    // Shrinking comes first: a title cut to its opening frees nearly as much
+    // as deleting it, and still starts at once.
+    for entry in &entries {
+        if used_bytes <= snapshot.cache.max_bytes && !tight {
+            break;
+        }
+        let key = entry.media_key.as_deref().unwrap_or_default();
+        let freed = state
+            .sessions
+            .trim(&entry.info_hash, &entry.files, |file, only| {
+                match trim::item_for_file(&history, key, only, file) {
+                    Some(item) => Some(trim::need_of(item, &unfinished)),
+                    // The viewer is part-way through something in here, and
+                    // the name does not say what: leave it whole.
+                    None if is_unfinished(entry) => None,
+                    None => Some(trim::Need::Opening),
+                }
+            })
+            .await;
+        if freed > 0 {
+            used_bytes = cache_size(download_dir.clone()).await?;
+            let free_bytes = system::volume_free_bytes(&download_dir);
+            tight = cache::disk_is_tight(free_bytes);
+            critical = cache::disk_is_critical(free_bytes);
+        }
+    }
+
     for entry in entries {
         if used_bytes <= snapshot.cache.max_bytes && !tight {
             break;

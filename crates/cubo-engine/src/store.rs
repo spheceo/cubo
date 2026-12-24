@@ -475,6 +475,16 @@ impl CoreStore {
         self.persist_locked(data).await
     }
 
+    /// The torrent engine no longer manages this source; its files stay.
+    pub async fn forget_torrent_id(&self, info_hash: &str) -> Result<(), String> {
+        let _writer = self.persist_lock.lock().await;
+        let mut data = self.data.lock().await;
+        for entry in data.cache_entries.iter_mut().filter(|entry| entry.info_hash == info_hash) {
+            entry.torrent_id = None;
+        }
+        self.persist_locked(data).await
+    }
+
     /// After a restart: torrent ids belonged to the previous process, so
     /// entries fall back to their info hash; entries whose files are all
     /// gone are dropped.

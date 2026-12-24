@@ -304,3 +304,67 @@ async fn eviction_removes_entries_rqbit_forgot_before_the_title_just_watched() {
     server.abort();
     fs::remove_dir_all(root).unwrap();
 }
+
+/// Twelve hours after it was finished, a title shrinks to its opening and its
+/// end; not sooner, and not while another Core on this data folder has it.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test]
+async fn a_settled_title_shrinks_unless_another_core_uses_it() {
+    const MIB: usize = 1024 * 1024;
+    let root = temp_dir("trim-settled");
+    let (state, server) = fixture_state(&root, false).await;
+    let file = state.current_download_dir().await.join("Film.mkv");
+    fs::write(&file, vec![7u8; 40 * MIB]).unwrap();
+    let torrent = librqbit::create_torrent(
+        &file,
+        librqbit::CreateTorrentOptions { piece_length: Some(MIB as u32), ..Default::default() },
+        &librqbit::spawn_utils::BlockingSpawner::new(1),
+    )
+    .await
+    .unwrap();
+    let hash = torrent.info_hash().as_string();
+    let saved = root.join("torrent-meta").join(format!("{hash}.torrent"));
+    fs::create_dir_all(saved.parent().unwrap()).unwrap();
+    fs::write(&saved, torrent.as_bytes().unwrap()).unwrap();
+    let record = root.join("piece-state").join(format!("{hash}.bitv"));
+    fs::write(&record, [0xff; 5]).unwrap();
+    let path = file.to_string_lossy().into_owned();
+    state
+        .store
+        .touch_cache(None, hash.clone(), Some("movie:5".into()), None, vec![path])
+        .await
+        .unwrap();
+    state
+        .store
+        .record_playback(
+            serde_json::from_value(json!({
+                "key": "movie:5", "mediaId": 5, "mediaType": "movie", "title": "Film",
+                "positionSeconds": 3599, "durationSeconds": 3600,
+                "watchHref": "/watch/movie/5", "detailHref": "/movie/5"
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let hours_later = |hours: u64| store::now_millis() + hours * 60 * 60 * 1000;
+
+    trim_settled(&state, hours_later(11)).await;
+    assert_eq!(fs::read(&record).unwrap(), [0xff; 5], "too soon");
+
+    let other_core = fs::File::open(&saved).unwrap();
+    other_core.lock_shared().unwrap();
+    trim_settled(&state, hours_later(13)).await;
+    assert_eq!(fs::read(&record).unwrap(), [0xff; 5], "in use elsewhere");
+    drop(other_core);
+
+    trim_settled(&state, hours_later(13)).await;
+    assert_eq!(fs::read(&record).unwrap(), [0xff, 0, 0, 0, 0xff]);
+    let left = allocated_bytes(&fs::metadata(&file).unwrap());
+    assert!(left <= 17 * MIB as u64, "{left}");
+    assert_eq!(fs::metadata(&file).unwrap().len(), 40 * MIB as u64);
+    let entries = state.store.cache_snapshot().await.cache_entries;
+    assert!(entries.iter().any(|entry| entry.info_hash == hash), "still in the cache");
+
+    server.abort();
+    fs::remove_dir_all(root).unwrap();
+}

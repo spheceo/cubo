@@ -1548,6 +1548,7 @@ impl PeerHandler {
                                     .state
                                     .streams
                                     .iter_next_pieces(&self.state.lengths),
+                                ahead: &self.state.streams.ahead(&self.state.lengths),
                                 file_priorities: priorities,
                                 file_infos: &self.state.metadata.file_infos,
                                 peer_has_piece,

@@ -9,7 +9,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -30,6 +30,7 @@ use crate::segment_plan::SegmentPlan;
 use crate::source_memory::{SourceMemory, MAX_PEERS};
 use crate::store::CoreStore;
 use crate::transcode::{AudioTrack, MediaProbe, TranscodeManager};
+use crate::trim::{Need, Trim};
 
 type ManagedTorrentHandle = Arc<ManagedTorrent>;
 
@@ -60,6 +61,9 @@ const PREFETCH_OPENING_SECONDS: f64 = 180.0;
 const PREFETCH_OPENING_MAX_BYTES: u64 = 192 * 1024 * 1024;
 const PREFETCH_OPENING_TIMEOUT: Duration = Duration::from_secs(90);
 const PREFETCH_PREVIEW_WARM_BYTES: u64 = 8 * 1024 * 1024;
+/// How much of the movie playback needs to get going, and at most.
+const OPENING_SECONDS: f64 = 6.0;
+const OPENING_MAX_BYTES: u64 = 24 * 1024 * 1024;
 const PREFETCH_PAUSE_GRACE: Duration = Duration::from_secs(20);
 /// End of an MKV fetched along with its header: room for the keyframe index
 /// of a long film.
@@ -444,6 +448,12 @@ pub struct SessionManager {
     /// Torrents kept alive briefly after an info-page prefetch so clicking
     /// Play within seconds reuses live peers instead of reconnecting.
     warm_grace: Mutex<HashMap<usize, Instant>>,
+    /// Shared locks on the saved `.torrent` of every source rqbit manages
+    /// here. A released Core and a dev Core can share one data folder; the
+    /// lock keeps either from trimming pieces the other believes it has.
+    claims: Mutex<HashMap<String, std::fs::File>>,
+    /// Whether the download folder can be trimmed, once it has been tried.
+    trimmable: Mutex<Option<(PathBuf, bool)>>,
 }
 
 impl SessionManager {
@@ -477,6 +487,8 @@ impl SessionManager {
             prefetching: Mutex::new(HashMap::new()),
             parked: Mutex::new(HashSet::new()),
             warm_grace: Mutex::new(HashMap::new()),
+            claims: Mutex::new(HashMap::new()),
+            trimmable: Mutex::new(None),
         });
         manager.memory.prune();
         let sweeper = Arc::downgrade(&manager);
@@ -630,6 +642,7 @@ impl SessionManager {
         self.media_cache.lock().unwrap().clear();
         self.byte_maps.lock().unwrap().clear();
         self.parked.lock().unwrap().clear();
+        self.claims.lock().unwrap().clear();
         let _ = std::fs::remove_dir_all(&self.metadata_dir);
         let _ = std::fs::remove_dir_all(&self.piece_state_dir);
     }
@@ -638,6 +651,119 @@ impl SessionManager {
     /// claim pieces that are gone.
     pub fn forget_pieces(&self, info_hash: &str) {
         let _ = std::fs::remove_file(self.piece_state_dir.join(format!("{info_hash}.bitv")));
+    }
+
+    /// Whether a session, a prefetch or a warm torrent uses this source.
+    fn in_use(&self, info_hash: &str) -> bool {
+        self.open_info_hashes().contains(info_hash)
+            || self.is_prefetching_hash(info_hash)
+            || self
+                .managed(info_hash)
+                .is_some_and(|handle| self.live_torrent_ids().contains(&handle.id().to_string()))
+    }
+
+    fn managed(&self, info_hash: &str) -> Option<ManagedTorrentHandle> {
+        let hash = info_hash.parse::<Id20>().ok()?;
+        self.rqbit.get(TorrentIdOrHash::Hash(hash))
+    }
+
+    /// Tells other Cores on this data folder that this one uses the source.
+    /// Waits out a trim, which takes a moment at most.
+    async fn claim(&self, info_hash: &str) {
+        if !cfg!(unix) || self.claims.lock().unwrap().contains_key(info_hash) {
+            return;
+        }
+        let path = self.metadata_path(info_hash);
+        let locked = tokio::task::spawn_blocking(move || {
+            let file = std::fs::File::open(path).ok()?;
+            file.lock_shared().ok()?;
+            Some(file)
+        });
+        if let Ok(Some(file)) = locked.await {
+            self.claims.lock().unwrap().insert(info_hash.to_owned(), file);
+        }
+    }
+
+    /// Shrinks an idle source to what `need` says the viewer still wants of
+    /// each file (see `trim`), and returns the bytes given back. Does nothing
+    /// to a source in use, here or in another Core.
+    pub async fn trim(
+        &self,
+        info_hash: &str,
+        files: &[String],
+        need: impl Fn(&Path, bool) -> Option<Need> + Send + Sync,
+    ) -> u64 {
+        if self.in_use(info_hash) {
+            return 0;
+        }
+        let download_dir = self.download_dir.read().await.clone();
+        let path = self.metadata_path(info_hash);
+        let record = self.piece_state_dir.join(format!("{info_hash}.bitv"));
+        let plan = || {
+            let torrent = std::fs::read(&path).ok()?;
+            Trim::plan(&torrent, &record, &download_dir, files, |index, file, only| {
+                let need = need(file, only)?;
+                let index = self.memory.load_media(info_hash, index).and_then(|(_, index)| index);
+                Some((need, index.map(|index| index.byte_map).unwrap_or_default()))
+            })
+        };
+        if plan().is_none() || !self.can_trim(&download_dir) {
+            return 0;
+        }
+
+        // From here on a session opening this source waits in `claim`. One
+        // that got past it is already in the list `in_use` looks at.
+        let ours = self.claims.lock().unwrap().remove(info_hash).is_some();
+        let Ok(lock) = std::fs::File::open(&path) else {
+            return 0;
+        };
+        if lock.try_lock().is_err() || self.in_use(info_hash) {
+            drop(lock);
+            if ours {
+                self.claim(info_hash).await;
+            }
+            return 0;
+        }
+        if let Some(handle) = self.managed(info_hash) {
+            // rqbit holds its own copy of the piece record. The next session
+            // adds the torrent again from the saved one, as after a restart.
+            self.parked.lock().unwrap().remove(&handle.id());
+            if let Err(error) = self.rqbit.delete(TorrentIdOrHash::Id(handle.id()), false).await {
+                tracing::warn!(target: "engine", info_hash, %error, "could not release a source to trim it");
+                return 0;
+            }
+            if let Err(error) = self.store.forget_torrent_id(info_hash).await {
+                tracing::warn!(target: "engine", info_hash, %error, "could not update the cache index");
+            }
+        }
+        // The record may have moved on since, so look again.
+        let Some(trim) = plan() else {
+            return 0;
+        };
+        let trimmed = tokio::task::spawn_blocking(move || {
+            let _until_done = lock;
+            trim.apply()
+        });
+        match trimmed.await.unwrap_or_else(|error| Err(std::io::Error::other(error))) {
+            Ok(freed) => {
+                tracing::info!(target: "engine", info_hash, freed_bytes = freed, "trimmed a source");
+                freed
+            }
+            Err(error) => {
+                tracing::warn!(target: "engine", info_hash, %error, "could not trim a source");
+                0
+            }
+        }
+    }
+
+    fn can_trim(&self, download_dir: &Path) -> bool {
+        let mut known = self.trimmable.lock().unwrap();
+        if let Some((_, supported)) = known.as_ref().filter(|(dir, _)| dir == download_dir) {
+            return *supported;
+        }
+        let supported = crate::trim::is_supported(download_dir);
+        *known = Some((download_dir.to_path_buf(), supported));
+        supported
     }
 
     /// Fails every live session that still needs to download, e.g. when
@@ -1373,6 +1499,9 @@ impl SessionManager {
 
         let magnet = Magnet::parse(&request.magnet).ok();
         let magnet_hash = magnet.as_ref().and_then(|magnet| magnet.as_id20());
+        if let Some(hash) = magnet_hash {
+            self.claim(&hash.as_string()).await;
+        }
         let managed = magnet_hash.and_then(|hash| self.rqbit.get(TorrentIdOrHash::Hash(hash)));
         let cached_torrent_hit = Arc::new(AtomicBool::new(false));
 
@@ -1418,6 +1547,7 @@ impl SessionManager {
         };
         let info_hash = handle.info_hash().as_string();
         self.save_metadata(&info_hash, &handle);
+        self.claim(&info_hash).await;
         // Per-step timings: a reused torrent should resolve in milliseconds.
         let lookup_ms = started.elapsed().as_millis() as u64;
 
@@ -1531,8 +1661,17 @@ impl SessionManager {
                         // Keep `prefetching` active while warming the opening
                         // prefix so the 5 s maintenance loop does not pause
                         // the torrent mid-warm-up.
+                        // A title left part-way is warmed where it goes on.
+                        let range = match request.resume_seconds.filter(|seconds| *seconds > 0.0) {
+                            Some(seconds) => manager.opening_range(&source, seconds).await,
+                            None => None,
+                        };
                         manager
-                            .warm_prefix(&source, PREFETCH_PREVIEW_WARM_BYTES, Duration::from_secs(8))
+                            .warm_range(
+                                &source,
+                                range.unwrap_or(0..PREFETCH_PREVIEW_WARM_BYTES),
+                                Duration::from_secs(8),
+                            )
                             .await;
                         let deadline = Instant::now() + PREFETCH_PAUSE_GRACE;
                         manager
@@ -1622,23 +1761,38 @@ impl SessionManager {
         }
     }
 
-    async fn warm_prefix(&self, source: &Source, max_bytes: u64, timeout: Duration) {
-        let end = max_bytes.min(source.file_len);
-        if end == 0 {
+    /// What playback at `seconds` reads first. An MP4's map is read beside
+    /// everything else, so it may take a moment to appear.
+    async fn opening_range(&self, source: &Source, seconds: f64) -> Option<std::ops::Range<u64>> {
+        let key = format!("{}:{}", source.info_hash, source.file_index);
+        for _ in 0..30 {
+            let map = self.byte_maps.lock().unwrap().get(&key).cloned();
+            if let Some(map) = map {
+                return opening_bytes(&map, seconds);
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        None
+    }
+
+    async fn warm_range(&self, source: &Source, range: std::ops::Range<u64>, timeout: Duration) {
+        let end = range.end.min(source.file_len);
+        if end <= range.start {
             return;
         }
+        let max_bytes = end - range.start;
         let url = self.stream_url(source.torrent_id, source.file_index);
         let started = Instant::now();
         let read = async {
             let mut response = self
                 .http
                 .get(&url)
-                .header(reqwest::header::RANGE, format!("bytes=0-{}", end - 1))
+                .header(reqwest::header::RANGE, format!("bytes={}-{}", range.start, end - 1))
                 .send()
                 .await?
                 .error_for_status()?;
             let mut bytes = 0u64;
-            while bytes < end {
+            while bytes < max_bytes {
                 let Some(chunk) = response.chunk().await? else {
                     break;
                 };
@@ -1669,18 +1823,18 @@ impl SessionManager {
                 file = %source.file_name,
                 bytes,
                 warm_ms = started.elapsed().as_millis() as u64,
-                "prefetch warmed the prefix"
+                "prefetch warmed the start"
             ),
             Ok(Some(Ok(bytes))) => tracing::info!(
                 target: "session",
                 file = %source.file_name,
                 bytes,
                 warm_ms = started.elapsed().as_millis() as u64,
-                "prefetch prefix stream ended"
+                "prefetch warm-up stream ended"
             ),
-            Ok(Some(Err(error))) => tracing::info!(target: "session", file = %source.file_name, %error, "prefetch could not warm the prefix"),
-            Ok(None) => tracing::info!(target: "session", file = %source.file_name, "prefetch prefix warm-up stopped for playback"),
-            Err(_) => tracing::info!(target: "session", file = %source.file_name, "prefetch prefix warm-up timed out"),
+            Ok(Some(Err(error))) => tracing::info!(target: "session", file = %source.file_name, %error, "prefetch could not warm the start"),
+            Ok(None) => tracing::info!(target: "session", file = %source.file_name, "prefetch warm-up stopped for playback"),
+            Err(_) => tracing::info!(target: "session", file = %source.file_name, "prefetch warm-up timed out"),
         }
     }
 
@@ -1757,6 +1911,17 @@ impl SessionManager {
             .or(probe.duration_seconds);
         Ok((source, duration))
     }
+}
+
+/// The part of the file that playback opening at `seconds` reads first.
+fn opening_bytes(map: &ByteMap, seconds: f64) -> Option<std::ops::Range<u64>> {
+    let from = map.partition_point(|(time, _)| *time <= seconds).checked_sub(1)?;
+    let start = map[from].1;
+    let end = map[from..]
+        .iter()
+        .find(|(time, _)| *time >= seconds + OPENING_SECONDS)
+        .map_or(start + OPENING_MAX_BYTES, |(_, offset)| *offset);
+    (end > start).then(|| start..end.min(start + OPENING_MAX_BYTES))
 }
 
 /// Which movie-time stretches are on disk, given the torrent's piece bitmap.

@@ -24,3 +24,38 @@
   404. `rqbit_delete` checks the torrent is unknown before treating that as
   done; otherwise pre-restart cache entries can never be evicted and the
   budget falls on the title just watched.
+
+## Trimming
+
+Finished videos do not keep their gigabytes, and they are not simply deleted
+either (`trim.rs`). Cubo gives back the pieces nobody needs and leaves the
+file at full length with holes in it:
+
+- A finished title keeps its opening (30 s, 8–48 MiB) and its last 8 MiB
+  (the index), so it starts from disk while the swarm connects. A 4 GB film
+  becomes about 40 MB.
+- A title left part-way also keeps everything from two minutes before that
+  point. After 30 days without watching, only five minutes past it.
+- This happens 12 hours after the title was last watched, checked every ten
+  minutes. Over budget or on a tight disk it happens at once, least recently
+  used first, and only then are whole titles evicted.
+- Files the library knows nothing about stay whole until space runs out. In
+  a season pack, each file is matched to its own episode by name.
+
+Rules that keep it safe:
+
+- The piece record (`piece-state/<hash>.bitv`) is replaced *before* any hole
+  is made, by a new file and a rename. A crash in between wastes space until
+  the next pass; the other order would play zeros. rqbit may still flush its
+  old record, but into the file it had open.
+- Only idle sources: no session (failed ones count), prefetch or warm
+  torrent. rqbit forgets the torrent first, so the next session reads the new
+  record, as after a restart.
+- Every Core holds a shared lock on `torrent-meta/<hash>.torrent` for the
+  sources it manages; trimming needs the exclusive lock and skips the source
+  otherwise. A released Core and a dev Core can share this folder, and unlike
+  a deleted file, a hole shows through handles that are already open.
+- Holes are tried on a scratch file first. Where they do not work (exFAT and
+  some network drives, and Windows for now) nothing is trimmed.
+- Playing a trimmed title downloads what is missing again. rqbit fetches what
+  is ahead of the viewer first and what is behind them last.

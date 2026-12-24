@@ -75,7 +75,7 @@ import {
 import { armWatchSession, releaseWatchKeepalive } from '@/lib/background-playback';
 import { historyForEpisode, playbackKey } from '@/lib/library';
 import { resolveNextEpisode } from '@/lib/next-episode';
-import { loadPlayhead, playheadDeviceId, pickPlayhead, playableResume, RESUME_END_EPSILON, resumeForSource, resumeSeconds, savePlayhead } from '@/lib/playhead';
+import { loadPlayhead, playheadDeviceId, pickPlayhead, playableResume, playheadOf, RESUME_END_EPSILON, resumeForSource, resumeSeconds, savePlayhead } from '@/lib/playhead';
 import { isAutomaticSource, qualityRank, streamKey, type AudioTarget } from '@/lib/stream-select';
 import {
   audioTargetFor,
@@ -557,18 +557,7 @@ export function WatchScreen({
           const library = (sameCore ? await early : null) ?? (await getLibrary(connection));
           if (stale()) return false;
           const previous = library.history.find((item) => item.key === itemKey);
-          const chosen = pickPlayhead(
-            local,
-            previous
-              ? {
-                  positionSeconds: previous.positionSeconds,
-                  durationSeconds: previous.durationSeconds,
-                  updatedAt: previous.progressDeviceId === playheadDeviceId()
-                    ? previous.progressUpdatedAt ?? previous.lastWatchedAt
-                    : previous.lastWatchedAt,
-                }
-              : null,
-          );
+          const chosen = pickPlayhead(local, previous ? playheadOf(previous) : null);
           resume = chosen ? playableResume(chosen.positionSeconds, chosen.durationSeconds) : 0;
           lastDurationRef.current = chosen?.durationSeconds ?? 0;
         } catch {

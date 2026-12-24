@@ -26,6 +26,7 @@ pub mod system;
 #[cfg(test)]
 mod test_support;
 pub mod transcode;
+mod trim;
 pub mod update;
 pub mod web_static;
 

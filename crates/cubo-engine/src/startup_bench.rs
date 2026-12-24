@@ -323,17 +323,18 @@ fn report(scenario: &str, mut starts: Vec<Start>) {
 /// Cold start, the same title reopened, reopened after a Core restart, and a
 /// cold start part-way through on a Core that never saw it.
 async fn one_viewer(swarm: &Swarm, data: PathBuf) -> [Start; 4] {
+    let from = env_number("CUBO_BENCH_START", 0.0);
     let budget = 20 * 1024 * 1024 * 1024;
     let core = spawn_test_core(&data, budget).await;
     let player = Player::new(&core);
-    let (id, cold) = player.start(&swarm.magnet, &swarm.peers, 0.0).await;
+    let (id, cold) = player.start(&swarm.magnet, &swarm.peers, from).await;
     tokio::time::sleep(Duration::from_secs(3)).await;
     player.close(&id).await;
-    let (id, again) = player.start(&swarm.magnet, &swarm.peers, 0.0).await;
+    let (id, again) = player.start(&swarm.magnet, &swarm.peers, from).await;
     player.close(&id).await;
     let core = spawn_test_core(&data, budget).await;
     let player = Player::new(&core);
-    let (id, restarted) = player.start(&swarm.magnet, &swarm.peers, 0.0).await;
+    let (id, restarted) = player.start(&swarm.magnet, &swarm.peers, from).await;
     player.close(&id).await;
     let core = spawn_test_core(&data.join("other"), budget).await;
     let player = Player::new(&core);

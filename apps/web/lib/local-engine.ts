@@ -662,6 +662,8 @@ export function prefetchSource(
     title?: string;
     fileIndex?: number | null;
     hevc: boolean;
+    /** Where playback would go on: that part is warmed, not the opening. */
+    resumeSeconds?: number;
   },
 ): void {
   if (!engine.sessions) return;

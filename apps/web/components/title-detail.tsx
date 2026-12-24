@@ -72,7 +72,10 @@ export function TitleDetail({
       originalLanguage: details.originalLanguage,
       season: prefetchSeason,
       episode: prefetchEpisode,
+      watched: nextUp ? null : resume,
     });
+    // The library row changes as it is saved; one warm-up per title is enough.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [connection, details, prefetchSeason, prefetchEpisode]);
 
   return (
