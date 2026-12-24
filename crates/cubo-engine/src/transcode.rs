@@ -28,7 +28,7 @@ const COPYABLE_VIDEO: [&str; 2] = ["h264", "hevc"];
 /// Audio codecs browsers decode natively; everything else becomes AAC.
 const COPYABLE_AUDIO: [&str; 3] = ["aac", "mp3", "opus"];
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MediaProbe {
     pub video_codec: Option<String>,
     /// Interlaced video (broadcast HDTV captures). Browsers on macOS cannot
@@ -55,7 +55,7 @@ pub struct MediaProbe {
     pub chapters: Vec<Chapter>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AudioTrack {
     /// Absolute stream index (`-map 0:N`).
@@ -67,7 +67,7 @@ pub struct AudioTrack {
     pub default: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Chapter {
     pub start_seconds: f64,
     pub end_seconds: f64,

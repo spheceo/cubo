@@ -328,14 +328,25 @@ impl LivePeerState {
         }
     }
 
+    /// The peer dropped all our requests. Some answers may still be on the way.
+    pub fn forget_requests(&mut self) {
+        let dropped = self.inflight_requests.len();
+        self.inflight_requests.clear();
+        self.late_cancelled_request_tolerance += u32::try_from(dropped).unwrap_or(u32::MAX);
+    }
+
     pub fn cancel_inflight_requests_for_piece(&mut self, piece: ValidPieceIndex) {
+        self.cancel_inflight_requests(|request| request.piece_index == piece);
+    }
+
+    pub fn cancel_inflight_requests(&mut self, cancel: impl Fn(&InflightRequest) -> bool) {
         let tx = &self.tx;
         let late_cancelled_request_tolerance = &mut self.late_cancelled_request_tolerance;
         let before = self.inflight_requests.len();
         self.inflight_requests.retain(|req| {
-            if req.piece_index == piece {
+            if cancel(req) {
                 let _ = tx.send(WriterRequest::Message(Message::Cancel(Request {
-                    index: piece.get(),
+                    index: req.piece_index.get(),
                     begin: req.offset,
                     length: req.size,
                 })));

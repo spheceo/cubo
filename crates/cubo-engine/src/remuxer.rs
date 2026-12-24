@@ -603,6 +603,8 @@ impl Remuxer {
         let mut splitter = Fmp4Splitter::new();
         let mut buffer = vec![0u8; 256 * 1024];
         let mut current: Option<(usize, Vec<u8>)> = None;
+        // The segment after the last one opened.
+        let mut next = start;
         let mut changes = self.version.subscribe();
         loop {
             let count = reader
@@ -633,7 +635,6 @@ impl Remuxer {
                         // Never leave a planned segment empty: a stretch with
                         // no keyframe (only possible on grid plans) files its
                         // next fragment under the first unfilled segment.
-                        let next = current.as_ref().map_or(start, |(open, _)| open + 1);
                         let index = index.min(next);
                         match current.as_mut() {
                             Some((open, bytes)) if *open == index => {
@@ -646,6 +647,16 @@ impl Remuxer {
                                 self.set_cursor(id, index);
                                 self.wait_for_room(id, index, &mut changes).await?;
                                 current = Some((index, fragment.bytes.to_vec()));
+                                next = index + 1;
+                            }
+                        }
+                        // The segment is complete once its last fragment is
+                        // in. Waiting for the next fragment to say so costs a
+                        // whole extra keyframe interval of source data.
+                        let until = fragment.video_end - OUTPUT_TS_OFFSET - self.input.origin;
+                        if self.plan.is_filled(index, until) {
+                            if let Some((done, bytes)) = current.take() {
+                                self.store_segment(id, done, bytes).await?;
                             }
                         }
                     }
@@ -867,7 +878,7 @@ mod tests {
         let path = fixture_mkv(spec)?;
         let bytes = std::fs::read(&path).ok()?;
         let index = read_index(&SliceSource(&bytes)).await.ok()?;
-        let plan = SegmentPlan::from_keyframes(&index.keyframes, index.duration_seconds?);
+        let plan = SegmentPlan::from_keyframes(&index.keyframes, index.duration_seconds?, 0.0);
         let dir = std::env::temp_dir().join(format!("cubo-remux-{}", uuid::Uuid::new_v4()));
         Some(Remuxer::new(
             RemuxInput {

@@ -234,6 +234,7 @@ async fn fixture_state(
         previews: Arc::new(crate::preview::PreviewManager::new(
             root.join("sessions").with_file_name("preview-clips"),
         )),
+        catalog: CatalogCache::new(root.join("catalog-cache")),
     };
     (state, server)
 }

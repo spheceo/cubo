@@ -10,6 +10,7 @@
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -26,6 +27,7 @@ use crate::mkv_index::{self, ByteSource, MkvIndex};
 use crate::mp4_index::{self, ByteMap};
 use crate::remuxer::{RemuxInput, RemuxStatus, Remuxer, VideoTranscode};
 use crate::segment_plan::SegmentPlan;
+use crate::source_memory::{SourceMemory, MAX_PEERS};
 use crate::store::CoreStore;
 use crate::transcode::{AudioTrack, MediaProbe, TranscodeManager};
 
@@ -59,7 +61,13 @@ const PREFETCH_OPENING_MAX_BYTES: u64 = 192 * 1024 * 1024;
 const PREFETCH_OPENING_TIMEOUT: Duration = Duration::from_secs(90);
 const PREFETCH_PREVIEW_WARM_BYTES: u64 = 8 * 1024 * 1024;
 const PREFETCH_PAUSE_GRACE: Duration = Duration::from_secs(20);
-const CACHED_TORRENT_TIMEOUT: Duration = Duration::from_millis(450);
+/// End of an MKV fetched along with its header: room for the keyframe index
+/// of a long film.
+const MKV_TAIL_BYTES: u64 = 256 * 1024;
+/// Raced against the swarm, so it can take its time.
+const CACHED_TORRENT_TIMEOUT: Duration = Duration::from_secs(10);
+/// How often a playing session's peers are written down.
+const REMEMBER_PEERS_EVERY: Duration = Duration::from_secs(120);
 const MAX_CACHED_TORRENT_BYTES: u64 = 2 * 1024 * 1024;
 
 #[derive(Debug, Clone, Deserialize)]
@@ -410,6 +418,10 @@ pub struct SessionManager {
     /// restart, and even a managed torrent re-fetches it from peers when
     /// re-added by magnet).
     metadata_dir: PathBuf,
+    /// Probes, keyframe indexes and good peers from earlier runs.
+    memory: SourceMemory,
+    /// When each playing source's peers were last written down.
+    peers_saved: Mutex<HashMap<String, Instant>>,
     /// rqbit's saved have-pieces records (`<info hash>.bitv`), which let a
     /// torrent re-added after a restart skip hashing files already on disk.
     piece_state_dir: PathBuf,
@@ -454,6 +466,8 @@ impl SessionManager {
             store,
             download_dir,
             sessions_dir,
+            memory: SourceMemory::new(metadata_dir.clone()),
+            peers_saved: Mutex::new(HashMap::new()),
             metadata_dir,
             piece_state_dir,
             sessions: Mutex::new(HashMap::new()),
@@ -464,6 +478,7 @@ impl SessionManager {
             parked: Mutex::new(HashSet::new()),
             warm_grace: Mutex::new(HashMap::new()),
         });
+        manager.memory.prune();
         let sweeper = Arc::downgrade(&manager);
         tokio::spawn(async move {
             loop {
@@ -760,6 +775,7 @@ impl SessionManager {
         // title page preview closes when Play opens the full player on the
         // same torrent), and so does a prefetch still warming it.
         if let Some(source) = source {
+            self.remember_peers(&source);
             let manager = self.clone();
             tokio::spawn(async move {
                 tokio::time::sleep(PAUSE_GRACE).await;
@@ -781,9 +797,25 @@ impl SessionManager {
         let sessions: Vec<Arc<PlaybackSession>> =
             self.sessions.lock().unwrap().values().cloned().collect();
         for session in sessions {
-            let (idle, phase, remuxer) = session.update(|inner| {
-                (inner.last_seen.elapsed(), inner.phase, inner.remuxer.clone())
+            let (idle, phase, remuxer, source) = session.update(|inner| {
+                (
+                    inner.last_seen.elapsed(),
+                    inner.phase,
+                    inner.remuxer.clone(),
+                    inner.source.clone(),
+                )
             });
+            if let Some(source) = source.filter(|_| matches!(phase, Phase::Ready)) {
+                let due = self
+                    .peers_saved
+                    .lock()
+                    .unwrap()
+                    .get(&source.info_hash)
+                    .is_none_or(|at| at.elapsed() >= REMEMBER_PEERS_EVERY);
+                if due {
+                    self.remember_peers(&source);
+                }
+            }
             if idle > IDLE_TIMEOUT {
                 self.close(&session.id, "no heartbeat").await;
                 continue;
@@ -990,7 +1022,8 @@ impl SessionManager {
                     .to_path_buf();
                 let duration = duration
                     .ok_or_else(|| Failure::new("probe_failed", "The source does not report its length."))?;
-                let (plan, origin) = plan_for(index.as_ref(), duration);
+                let opening = session.update(|inner| inner.position);
+                let (plan, origin) = plan_for(index.as_ref(), duration, opening);
                 tracing::info!(
                     target: "session",
                     session = %session.id,
@@ -1098,6 +1131,18 @@ impl SessionManager {
             url: url.clone(),
             len: source.file_len,
         };
+        if let Some((probe, index)) = self.memory.load_media(&source.info_hash, source.file_index) {
+            self.cache_media(key.clone(), &probe, index.as_ref());
+            if !is_mkv {
+                self.map_mp4(key, index_source);
+            }
+            let timings = MediaTimings {
+                probe_ms: waited.elapsed().as_millis() as u64,
+                index_ms: None,
+                cached: true,
+            };
+            return Ok((probe, index, timings));
+        }
         let started = Instant::now();
         let ((probe, probe_ms), index) = tokio::join!(
             async {
@@ -1106,7 +1151,18 @@ impl SessionManager {
             },
             async {
                 if is_mkv && !skip_index {
-                    let index = mkv_index::read_index(&index_source).await;
+                    // The keyframe index sits at the end of nearly every MKV,
+                    // but only the header says so for certain. Ask for the end
+                    // right away, so that both arrive together.
+                    let tail = index_source.len.min(MKV_TAIL_BYTES);
+                    let index = tokio::select! {
+                        biased;
+                        index = mkv_index::read_index(&index_source) => index,
+                        () = async {
+                            let _ = index_source.read_at(index_source.len - tail, tail).await;
+                            std::future::pending().await
+                        } => unreachable!(),
+                    };
                     Some((index, started.elapsed().as_millis() as u64))
                 } else {
                     None
@@ -1127,37 +1183,58 @@ impl SessionManager {
             }
             None => None,
         };
-        if let Some(index) = index.as_ref().filter(|index| index.byte_map.len() >= 2) {
+        if !skip_index {
+            self.cache_media(key.clone(), &probe, index.as_ref());
+            // A missing MKV index may only mean the read failed this time.
+            if !is_mkv || index.is_some() {
+                self.memory
+                    .save_media(&source.info_hash, source.file_index, &probe, index.as_ref());
+            }
+        } else if let Some(index) = index.as_ref() {
+            self.cache_byte_map(&key, index);
+        }
+        if !is_mkv {
+            self.map_mp4(key, index_source);
+        }
+        Ok((probe, index, timings))
+    }
+
+    /// MP4 sample tables sit in `moov`, which the probe pulled onto disk. Reads
+    /// them beside playback, never in its way.
+    fn map_mp4(self: &Arc<Self>, key: String, source: HttpSource) {
+        let manager = self.clone();
+        tokio::spawn(async move {
+            match mp4_index::read_byte_map(&source).await {
+                Ok(map) if map.len() >= 2 => {
+                    manager.byte_maps.lock().unwrap().insert(key, Arc::new(map));
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::info!(target: "session", %error, "no MP4 sample index; download bar is approximate");
+                }
+            }
+        });
+    }
+
+    fn cache_media(&self, key: String, probe: &MediaProbe, index: Option<&MkvIndex>) {
+        let mut cache = self.media_cache.lock().unwrap();
+        if cache.len() >= MEDIA_CACHE_ENTRIES {
+            cache.clear();
+            self.byte_maps.lock().unwrap().clear();
+        }
+        if let Some(index) = index {
+            self.cache_byte_map(&key, index);
+        }
+        cache.insert(key, (probe.clone(), index.cloned()));
+    }
+
+    fn cache_byte_map(&self, key: &str, index: &MkvIndex) {
+        if index.byte_map.len() >= 2 {
             self.byte_maps
                 .lock()
                 .unwrap()
-                .insert(key.clone(), Arc::new(index.byte_map.clone()));
-        } else if !is_mkv {
-            // MP4 sample tables sit in `moov`, which the probe just pulled
-            // onto disk. Read them beside playback, never in its way.
-            let manager = self.clone();
-            let map_key = key.clone();
-            tokio::spawn(async move {
-                match mp4_index::read_byte_map(&index_source).await {
-                    Ok(map) if map.len() >= 2 => {
-                        manager.byte_maps.lock().unwrap().insert(map_key, Arc::new(map));
-                    }
-                    Ok(_) => {}
-                    Err(error) => {
-                        tracing::info!(target: "session", %error, "no MP4 sample index; download bar is approximate");
-                    }
-                }
-            });
+                .insert(key.to_owned(), Arc::new(index.byte_map.clone()));
         }
-        if !skip_index {
-            let mut cache = self.media_cache.lock().unwrap();
-            if cache.len() >= MEDIA_CACHE_ENTRIES {
-                cache.clear();
-                self.byte_maps.lock().unwrap().clear();
-            }
-            cache.insert(key, (probe.clone(), index.clone()));
-        }
-        Ok((probe, index, timings))
     }
 
     /// Stretches of the session's file already on disk, in movie seconds.
@@ -1189,6 +1266,20 @@ impl SessionManager {
         available_from_pieces(&have, file_offset, piece_len, source.file_len, duration, map.as_deref())
     }
 
+    /// Writes down which peers delivered, for the next time this source is
+    /// opened.
+    fn remember_peers(&self, source: &Source) {
+        let peers = source.handle.known_peers(MAX_PEERS);
+        if peers.is_empty() {
+            return;
+        }
+        self.memory.save_peers(&source.info_hash, &peers);
+        self.peers_saved
+            .lock()
+            .unwrap()
+            .insert(source.info_hash.clone(), Instant::now());
+    }
+
     fn metadata_path(&self, info_hash: &str) -> PathBuf {
         self.metadata_dir.join(format!("{info_hash}.torrent"))
     }
@@ -1211,11 +1302,14 @@ impl SessionManager {
         }
     }
 
-    async fn fetch_cached_torrent(&self, info_hash: Id20) -> Option<Vec<u8>> {
-        let upper = info_hash.as_string().to_ascii_uppercase();
-        let url = format!("https://itorrents.org/torrent/{upper}.torrent");
-        let fetch = async {
-            let mut response = self.http.get(&url).send().await.ok()?;
+    /// The source's `.torrent` from a public cache, checked against the info
+    /// hash. Runs beside the swarm lookup; `hit` is set if it had the file.
+    fn fetch_cached_torrent(&self, info_hash: Id20, hit: Arc<AtomicBool>) -> librqbit::TorrentFileFuture {
+        let http = self.http.clone();
+        let fetch = async move {
+            let upper = info_hash.as_string().to_ascii_uppercase();
+            let url = format!("https://itorrents.org/torrent/{upper}.torrent");
+            let mut response = http.get(&url).send().await.ok()?;
             if !response.status().is_success()
                 || response
                     .content_length()
@@ -1231,13 +1325,18 @@ impl SessionManager {
                 bytes.extend_from_slice(&chunk);
             }
             let parsed = librqbit_core::torrent_metainfo::torrent_from_bytes(&bytes).ok()?;
-            let matches = parsed.info_hash == info_hash;
-            matches.then_some(bytes)
+            if parsed.info_hash != info_hash {
+                return None;
+            }
+            hit.store(true, Ordering::Relaxed);
+            Some(bytes::Bytes::from(bytes))
         };
-        tokio::time::timeout(CACHED_TORRENT_TIMEOUT, fetch)
-            .await
-            .ok()
-            .flatten()
+        Box::pin(async move {
+            tokio::time::timeout(CACHED_TORRENT_TIMEOUT, fetch)
+                .await
+                .ok()
+                .flatten()
+        })
     }
 
     /// Adds (or reuses) the torrent and selects the file to play.
@@ -1257,7 +1356,7 @@ impl SessionManager {
     ) -> Result<Source, Failure> {
         let started = Instant::now();
         let download_dir = self.download_dir.read().await.clone();
-        let options = AddTorrentOptions {
+        let mut options = AddTorrentOptions {
             overwrite: true,
             output_folder: Some(download_dir.to_string_lossy().into_owned()),
             only_files: request.file_index.map(|index| vec![index]),
@@ -1266,18 +1365,16 @@ impl SessionManager {
             } else {
                 None
             },
-            initial_peers: (!request.peers.is_empty()).then(|| request.peers.clone()),
             // Whole-file storage: the file being watched is never evicted
             // piecemeal underneath the player.
             storage_factory: Some(FilesystemStorageFactory::default().boxed()),
             ..Default::default()
         };
 
-        let magnet_hash = Magnet::parse(&request.magnet)
-            .ok()
-            .and_then(|magnet| magnet.as_id20());
+        let magnet = Magnet::parse(&request.magnet).ok();
+        let magnet_hash = magnet.as_ref().and_then(|magnet| magnet.as_id20());
         let managed = magnet_hash.and_then(|hash| self.rqbit.get(TorrentIdOrHash::Hash(hash)));
-        let mut cached_torrent_hit = false;
+        let cached_torrent_hit = Arc::new(AtomicBool::new(false));
 
         let (torrent_id, handle, existing) = if let Some(handle) = managed {
             (handle.id(), handle, true)
@@ -1285,22 +1382,26 @@ impl SessionManager {
             let saved = magnet_hash
                 .map(|hash| self.metadata_path(&hash.as_string()))
                 .and_then(|path| std::fs::read(path).ok());
+            let mut peers = request.peers.clone();
+            if let Some(hash) = magnet_hash {
+                peers.extend(self.memory.load_peers(&hash.as_string()));
+            }
+            options.initial_peers = (!peers.is_empty()).then_some(peers);
             let add = match saved {
-                Some(bytes) => AddTorrent::from_bytes(bytes),
+                Some(bytes) => {
+                    // A `.torrent` only names its own trackers, which are often
+                    // long gone; the magnet's are what found peers before.
+                    options.trackers = magnet.map(|magnet| magnet.trackers);
+                    AddTorrent::from_bytes(bytes)
+                }
                 None => {
-                    let cached = if request.peers.is_empty() {
-                        match magnet_hash {
-                            Some(hash) => self.fetch_cached_torrent(hash).await,
-                            None => None,
-                        }
-                    } else {
-                        None
-                    };
-                    cached_torrent_hit = cached.is_some();
-                    match cached {
-                        Some(bytes) => AddTorrent::from_bytes(bytes),
-                        None => AddTorrent::from_url(request.magnet.clone()),
+                    // The metadata comes from a public cache or from peers,
+                    // whichever answers first. Peers found meanwhile are kept.
+                    if request.peers.is_empty() {
+                        options.torrent_file =
+                            magnet_hash.map(|hash| self.fetch_cached_torrent(hash, cached_torrent_hit.clone()));
                     }
+                    AddTorrent::from_url(request.magnet.clone())
                 }
             };
             let response = tokio::time::timeout(RESOLVE_TIMEOUT, self.rqbit.add_torrent(add, Some(options)))
@@ -1374,7 +1475,7 @@ impl SessionManager {
             file = %file_name,
             file_bytes = file_len,
             reused = existing,
-            cached_torrent_hit,
+            cached_torrent_hit = cached_torrent_hit.load(Ordering::Relaxed),
             lookup_ms,
             select_ms,
             record_ms = started.elapsed().as_millis() as u64 - lookup_ms - select_ms,
@@ -1414,6 +1515,7 @@ impl SessionManager {
             let result = manager.run_prefetch(&key, &request).await;
             match result {
                 Ok((source, duration)) => {
+                    manager.remember_peers(&source);
                     let playing = manager.live_info_hashes().contains(&source.info_hash);
                     if manager.file_wanted(&source.info_hash, source.file_index) {
                         // The prefetched file is the one being played (the
@@ -1784,15 +1886,16 @@ fn choose_mode(probe: &MediaProbe, file_name: &str, hevc_capable: bool) -> Resul
     }
 }
 
-/// Builds the segment layout and the source time that becomes playlist zero.
-fn plan_for(index: Option<&MkvIndex>, duration: f64) -> (SegmentPlan, f64) {
+/// Builds the segment layout for a session that opens at `opening`, and the
+/// source time that becomes playlist zero.
+fn plan_for(index: Option<&MkvIndex>, duration: f64, opening: f64) -> (SegmentPlan, f64) {
     match index {
         Some(index) if index.keyframes.len() >= 2 => {
             let first = index.keyframes[0];
             // Sources cut from broadcasts can begin at a large timestamp.
             let origin = if first > 0.5 { first } else { 0.0 };
             let keyframes: Vec<f64> = index.keyframes.iter().map(|time| time - origin).collect();
-            (SegmentPlan::from_keyframes(&keyframes, duration - origin), origin)
+            (SegmentPlan::from_keyframes(&keyframes, duration - origin, opening), origin)
         }
         _ => (SegmentPlan::grid(duration), 0.0),
     }
@@ -1946,7 +2049,7 @@ mod tests {
             byte_map: vec![],
             video_end: None,
         };
-        let (plan, origin) = plan_for(Some(&index), 110.0);
+        let (plan, origin) = plan_for(Some(&index), 110.0, 0.0);
         assert_eq!(origin, 10.0);
         assert_eq!(plan.start(1), 6.0);
     }

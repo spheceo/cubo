@@ -478,6 +478,8 @@ export function WatchScreen({
   const itemKey = playbackKey(mediaType, mediaId, season, episode);
 
   useEffect(() => {
+    // Parsed by the time the session is ready for it.
+    void import('hls.js').catch(() => undefined);
     armWatchSession();
     return () => releaseWatchKeepalive();
   }, []);
@@ -536,6 +538,10 @@ export function WatchScreen({
     let resume = resumeFrom ?? 0;
     let savedInfoHash: string | undefined;
     try {
+      // Usually the page is already connected; read the library beside the
+      // check that Core is still the same one, not after it.
+      const known = resumeFrom == null ? core.connection : null;
+      const early = known ? getLibrary(known).catch(() => null) : null;
       connection = await core.connect();
       if (stale()) return false;
       if (!connection.sessions) {
@@ -546,7 +552,9 @@ export function WatchScreen({
         const local = loadPlayhead(itemKey);
         savedInfoHash = local?.infoHash;
         try {
-          const library = await getLibrary(connection);
+          const sameCore =
+            known?.baseUrl === connection.baseUrl && known.token === connection.token;
+          const library = (sameCore ? await early : null) ?? (await getLibrary(connection));
           if (stale()) return false;
           const previous = library.history.find((item) => item.key === itemKey);
           const chosen = pickPlayhead(

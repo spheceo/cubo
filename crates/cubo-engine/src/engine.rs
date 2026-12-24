@@ -33,6 +33,7 @@ use tower_http::trace::TraceLayer;
 use uuid::Uuid;
 
 use crate::cache;
+use crate::catalog_cache::CatalogCache;
 use crate::pairing::{PairAttempt, PairingManager};
 use crate::paths::home_dir;
 use crate::preview::PreviewRequest;
@@ -110,6 +111,7 @@ struct BridgeState {
     /// Core-owned playback sessions (the rebuilt playback pipeline).
     sessions: Arc<SessionManager>,
     previews: Arc<crate::preview::PreviewManager>,
+    catalog: Arc<CatalogCache>,
 }
 
 impl BridgeState {
@@ -263,7 +265,9 @@ pub async fn start(download_dir: PathBuf) -> Result<u16, String> {
                 previews: Arc::new(crate::preview::PreviewManager::new(
                     sessions_dir.with_file_name("preview-clips"),
                 )),
+                catalog: CatalogCache::new(sessions_dir.with_file_name("catalog-cache")),
             };
+            tokio::spawn(crate::catalog::keep_warm(state.client.clone(), state.catalog.clone()));
             let router = bridge_router(state.clone());
 
             let maintenance_state = state.clone();
@@ -1355,6 +1359,7 @@ async fn clear_cache(State(state): State<BridgeState>, headers: HeaderMap) -> Re
 async fn empty_cache(state: &BridgeState, download_dir: &std::path::Path) -> Result<(), String> {
     state.sessions.close_all().await;
     state.sessions.clear_metadata();
+    state.catalog.clear();
     state.transcode.clear_cache().await;
     delete_all_torrents(state).await?;
     let download_path = download_dir.to_path_buf();
@@ -1886,11 +1891,11 @@ async fn web_fallback(
     request: axum::extract::Request,
 ) -> Response {
     if request.uri().path().starts_with("/api/") {
-        return crate::catalog::proxy(&state.client, request).await;
+        return crate::catalog::proxy(&state.client, &state.catalog, request).await;
     }
 
     let Some(web_origin) = state.web_origin.clone() else {
-        return crate::web_static::serve(request.uri().path());
+        return crate::web_static::serve(request.uri().path(), request.headers());
     };
 
     let is_socket_upgrade = request
@@ -3526,6 +3531,7 @@ mod tests {
             previews: Arc::new(crate::preview::PreviewManager::new(
                 sessions_dir.with_file_name("preview-clips"),
             )),
+            catalog: CatalogCache::new(sessions_dir.with_file_name("catalog-cache")),
         };
         tokio::spawn(async move {
             let service = bridge_router(state).into_make_service_with_connect_info::<SocketAddr>();
@@ -3880,6 +3886,7 @@ pub(crate) async fn spawn_test_core(root: &std::path::Path, cache_max_bytes: u64
         previews: Arc::new(crate::preview::PreviewManager::new(
             sessions_dir.with_file_name("preview-clips"),
         )),
+        catalog: CatalogCache::new(sessions_dir.with_file_name("catalog-cache")),
     };
     let maintenance = state.clone();
     tokio::spawn(async move { cache_maintenance_loop(maintenance).await });

@@ -28,6 +28,11 @@ type StreamId = usize;
 // 32 mb lookahead by default.
 const PER_STREAM_BUF_DEFAULT: u64 = 32 * 1024 * 1024;
 
+// The part of the lookahead that all peers fetch together, block by block and
+// in order, because a reader is waiting for it or will be soon. Never less than
+// two pieces, so there is always a next one to move on to.
+const PER_STREAM_URGENT: u64 = 8 * 1024 * 1024;
+
 struct StreamState {
     file_id: usize,
     file_len: u64,
@@ -39,6 +44,19 @@ struct StreamState {
 impl StreamState {
     fn current_piece(&self, lengths: &Lengths) -> Option<CurrentPiece> {
         lengths.compute_current_piece(self.position, self.file_abs_offset)
+    }
+
+    fn urgent(&self, lengths: &Lengths) -> std::ops::Range<u32> {
+        let piece_length = lengths.default_piece_length() as u64;
+        let start = self.file_abs_offset + self.position;
+        let first = start / piece_length;
+        let last_byte = (self.file_abs_offset + self.file_len).saturating_sub(1);
+        let last = ((start + PER_STREAM_URGENT) / piece_length)
+            .max(first + 1)
+            .min(last_byte / piece_length);
+        #[allow(clippy::cast_possible_truncation)]
+        let window = first as u32..last as u32 + 1;
+        if self.position >= self.file_len { 0..0 } else { window }
     }
 
     fn queue<'a>(&self, lengths: &'a Lengths) -> impl Iterator<Item = ValidPieceIndex> + use<'a> {
@@ -101,6 +119,15 @@ impl TorrentStreams {
         Interleave { all: all.into() }
     }
 
+    /// The pieces each open stream reads next, in shuffled stream order so
+    /// that concurrent readers share the swarm evenly.
+    pub(crate) fn urgent_windows(&self, lengths: &Lengths) -> Vec<std::ops::Range<u32>> {
+        use rand::seq::SliceRandom;
+        let mut windows: Vec<_> = self.streams.iter().map(|s| s.urgent(lengths)).collect();
+        windows.shuffle(&mut rand::rng());
+        windows
+    }
+
     pub(crate) fn wake_streams_on_piece_completed(
         &self,
         piece_id: ValidPieceIndex,
@@ -118,6 +145,10 @@ impl TorrentStreams {
                 waker.wake();
             }
         }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.streams.is_empty()
     }
 
     fn drop_stream(&self, stream_id: StreamId) -> Option<StreamState> {
