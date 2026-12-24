@@ -57,6 +57,8 @@ pub const DEV_CORE_PORT: u16 = 8764;
 /// This build's slot. There is no scanning: a busy slot means that Core is
 /// already running, and starting a second one is refused.
 pub const CORE_PORT: u16 = if cfg!(debug_assertions) { DEV_CORE_PORT } else { PROD_CORE_PORT };
+/// Where the other kind of Core would be, working on the same data folder.
+const OTHER_CORE_PORT: u16 = if cfg!(debug_assertions) { PROD_CORE_PORT } else { DEV_CORE_PORT };
 /// Persist often starts at login before Tailscale has an address. Retry soon,
 /// then keep polling so a later connect still gets :8765 on the tailnet IP.
 const TAILSCALE_REBIND_FIRST: Duration = Duration::from_secs(2);
@@ -113,6 +115,8 @@ struct BridgeState {
     sessions: Arc<SessionManager>,
     previews: Arc<crate::preview::PreviewManager>,
     catalog: Arc<CatalogCache>,
+    /// Port to look for another Core on this data folder before trimming.
+    other_core: Option<u16>,
 }
 
 impl BridgeState {
@@ -267,6 +271,7 @@ pub async fn start(download_dir: PathBuf) -> Result<u16, String> {
                     sessions_dir.with_file_name("preview-clips"),
                 )),
                 catalog: CatalogCache::new(sessions_dir.with_file_name("catalog-cache")),
+                other_core: Some(OTHER_CORE_PORT),
             };
             tokio::spawn(crate::catalog::keep_warm(state.client.clone(), state.catalog.clone()));
             let router = bridge_router(state.clone());
@@ -1596,9 +1601,23 @@ async fn cache_maintenance_loop(state: BridgeState) {
     }
 }
 
+/// Whether a second Core is running. Cores released before trimming existed do
+/// not mark what they use (`SessionManager::claim`), and a hole shows through
+/// files they have open. So nothing is trimmed next to another Core.
+async fn beside_another_core(state: &BridgeState) -> bool {
+    let Some(port) = state.other_core else {
+        return false;
+    };
+    let connect = tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port));
+    matches!(tokio::time::timeout(Duration::from_secs(1), connect).await, Ok(Ok(_)))
+}
+
 /// Shrinks titles nobody has watched for a while to what is still needed of
 /// them (see `trim`), without waiting for the budget to run out.
 async fn trim_settled(state: &BridgeState, now: u64) {
+    if beside_another_core(state).await {
+        return;
+    }
     let _cache_operation = state.cache_swap.read().await;
     let data = state.store.snapshot().await;
     let unfinished = cache::unfinished_keys(&data.history, now);
@@ -1651,7 +1670,8 @@ async fn enforce_cache_limit(state: &BridgeState) -> Result<(), String> {
 
     // Shrinking comes first: a title cut to its opening frees nearly as much
     // as deleting it, and still starts at once.
-    for entry in &entries {
+    let may_trim = (used_bytes > snapshot.cache.max_bytes || tight) && !beside_another_core(state).await;
+    for entry in entries.iter().filter(|_| may_trim) {
         if used_bytes <= snapshot.cache.max_bytes && !tight {
             break;
         }
@@ -3592,6 +3612,7 @@ mod tests {
                 sessions_dir.with_file_name("preview-clips"),
             )),
             catalog: CatalogCache::new(sessions_dir.with_file_name("catalog-cache")),
+            other_core: None,
         };
         tokio::spawn(async move {
             let service = bridge_router(state).into_make_service_with_connect_info::<SocketAddr>();
@@ -3947,6 +3968,7 @@ pub(crate) async fn spawn_test_core(root: &std::path::Path, cache_max_bytes: u64
             sessions_dir.with_file_name("preview-clips"),
         )),
         catalog: CatalogCache::new(sessions_dir.with_file_name("catalog-cache")),
+            other_core: None,
     };
     let maintenance = state.clone();
     tokio::spawn(async move { cache_maintenance_loop(maintenance).await });

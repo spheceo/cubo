@@ -235,6 +235,7 @@ async fn fixture_state(
             root.join("sessions").with_file_name("preview-clips"),
         )),
         catalog: CatalogCache::new(root.join("catalog-cache")),
+        other_core: None,
     };
     (state, server)
 }
@@ -312,7 +313,7 @@ async fn eviction_removes_entries_rqbit_forgot_before_the_title_just_watched() {
 async fn a_settled_title_shrinks_unless_another_core_uses_it() {
     const MIB: usize = 1024 * 1024;
     let root = temp_dir("trim-settled");
-    let (state, server) = fixture_state(&root, false).await;
+    let (mut state, server) = fixture_state(&root, false).await;
     let file = state.current_download_dir().await.join("Film.mkv");
     fs::write(&file, vec![7u8; 40 * MIB]).unwrap();
     let torrent = librqbit::create_torrent(
@@ -356,6 +357,13 @@ async fn a_settled_title_shrinks_unless_another_core_uses_it() {
     trim_settled(&state, hours_later(13)).await;
     assert_eq!(fs::read(&record).unwrap(), [0xff; 5], "in use elsewhere");
     drop(other_core);
+
+    // An older Core does not mark what it uses; one running is enough.
+    let older_core = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    state.other_core = Some(older_core.local_addr().unwrap().port());
+    trim_settled(&state, hours_later(13)).await;
+    assert_eq!(fs::read(&record).unwrap(), [0xff; 5], "another Core is running");
+    drop(older_core);
 
     trim_settled(&state, hours_later(13)).await;
     assert_eq!(fs::read(&record).unwrap(), [0xff, 0, 0, 0, 0xff]);

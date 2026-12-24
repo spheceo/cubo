@@ -19,6 +19,9 @@ without a strong reason and maintainer approval.
    mapped to fixed VOD segments (`mkv_index.rs`, `segment_plan.rs`,
    `remuxer.rs`). Every segment URL always names the same movie interval, so
    seeks and old playlist polls cannot splice different remux jobs together.
+   The plan is made once per session. The two segments where the session
+   opens aim for 2 s and 4 s instead of the usual 6 s: the first frame waits
+   for one whole segment. A seek does not change the plan.
 4. **Core owns the live file.** Sessions keep the torrent and selected file
    alive, pace conversion from heartbeats, and protect it from cache eviction.
    Closed sessions and failed race candidates release that protection.
@@ -60,12 +63,16 @@ re-encodes it; the player decodes on the viewing Mac.
   a magnet for a known torrent can hang on a fully downloaded file.
 - `POST /v1/prefetch` warms the next episode (last 12 minutes of the
   current one) and the title page's play target: metadata, header, probe.
-  Info-page prefetches warm an 8 MiB opening prefix (aborting immediately
-  if playback opens that file) and stay live for a 20 s grace window
-  (`warm_grace`) before pausing so clicking Play reuses live peers and
-  buffered opening pieces. Cold magnet resolution also races a verified
-  HTTPS `.torrent` metadata cache (`itorrents.org`, SHA-1 infohash
-  verified) and uses a tighter initial `ffprobe` budget (`1M` / `2M`,
+  Info-page prefetches warm the first seconds of video where playback will
+  open (aborting immediately if playback opens that file) and stay live for
+  a 20 s grace window (`warm_grace`) before pausing so clicking Play reuses
+  live peers and buffered opening pieces. Where playback opens is the
+  `resumeSeconds` the web app sends, worked out exactly as the watch screen
+  does (`lib/playhead.ts`); keep the two the same, or the warm-up fetches
+  the wrong part of the file. Cold magnet resolution asks the swarm and a
+  verified HTTPS `.torrent` metadata cache (`itorrents.org`, SHA-1 infohash
+  verified) at the same time, never one after the other, keeping any peers
+  found meanwhile, and uses a tighter initial `ffprobe` budget (`1M` / `2M`,
   falling back to `5M` / `10M`), while MKV startup indexing (`read_index`)
   skips the 24 MiB tail cluster scan whenever video `Cues` already reach
   within 20 s of container duration (only scanning short-video/long-audio
@@ -76,6 +83,11 @@ re-encodes it; the player decodes on the viewing Mac.
   disk. The player skips the recap on entry, often 60–110 s in, and that
   seek landed on pieces nobody had fetched: auto-next stalled 6–54 s on
   three of five Wayward Pines episodes (2026-10-19).
+- What a source turned out to be is remembered across restarts next to its
+  saved metadata (`source_memory.rs`): the ffprobe result and the keyframe
+  index (a torrent's contents never change), and the peers that delivered,
+  which are dialled before trackers and the DHT answer. A title on disk
+  starts after a restart without probing and without the swarm.
 - A closed session pauses its torrent only after a grace period with no
   live session on it: recovery and audio switches open a replacement on
   the same torrent, and an immediate pause drops every peer. A session
@@ -90,6 +102,21 @@ re-encodes it; the player decodes on the viewing Mac.
 
 ## Swarm
 
+- What a stream reads next (8 MiB, at least two pieces) is fetched by every
+  peer together, block by block, earliest piece first. rqbit gives each
+  whole piece to one peer; with 4 MiB pieces and an ordinary swarm the first
+  frame then waits for whichever slow peer drew the first piece (14 s
+  instead of 3 s in `just bench-startup`). A block a slow peer still owes is
+  asked again from one that would deliver it sooner, at most three copies.
+- Each peer gets as many requests as its own measured speed needs, not a
+  fixed 2 MiB: a long queue at a slow peer is what a seek or a late block
+  then waits behind.
+- After those, pieces ahead of an open stream come before pieces behind it.
+  A title resumed half-way fetches its second half before the part already
+  watched.
+- A piece several peers contributed to that fails its hash blames none of
+  them at once: each then downloads pieces alone until one checks out, and
+  the bad one is found that way.
 - Core listens for incoming peers (TCP + uTP on 48765, falling back to a
   free port) with UPnP. Without a listener, seeders behind NAT never reach
   Core and the same swarm streams far slower than in other clients.
@@ -192,6 +219,9 @@ first-frame latency, browser seek behavior, or actual audio language. Cold
 startup still depends on peer availability. A/V sync, playlist mapping, and
 segment-cache behavior remain load-bearing. `just soak` runs a real Core
 against a local swarm with a virtual player (see `soak_tests.rs`).
+`just bench-startup` times first frames (cold, reopened, after a restart)
+against slow, uneven, distant peers. Compare its numbers before and after a
+change, not with a real swarm.
 
 ## Open work
 

@@ -603,8 +603,8 @@ async fn playback_soak() {
     let movie_torrent = seed(&seeder, &single_movie, "Movie.2026.mp4", upload_kbps).await;
     let peer = seeder.listen_addr().unwrap();
 
-    // Budget smaller than two episodes: closed episodes must be evicted
-    // while the live one is never touched.
+    // Budget smaller than two episodes: closed episodes must make room (cut
+    // to their opening, or deleted) while the live one is never touched.
     let episode_bytes = std::fs::metadata(&pack_ep1).unwrap().len();
     let core = spawn_test_core(&root.join("core"), episode_bytes * 3 / 2).await;
     let client = Client::new(&core);
@@ -657,6 +657,17 @@ async fn playback_soak() {
             resume: 60.0,
             seeks: vec![(0.40, Seek::By(90.0)), (0.70, Seek::By(-150.0))],
         },
+        // The first episode again: by now only its opening is on disk.
+        Episode {
+            label: "S01E01-again",
+            magnet: pack_torrent.magnet.clone(),
+            media_key: "tv:1:1:1".into(),
+            file_index: None,
+            expected_file: "Show.S01E01.mkv",
+            source: pack_ep1.clone(),
+            resume: 0.0,
+            seeks: vec![(0.15, Seek::To(0.80))],
+        },
     ];
 
     let mut reports = Vec::new();
@@ -675,8 +686,15 @@ async fn playback_soak() {
         }
         if position == 2 {
             // While E03 played, the closed pack pushed the cache over budget
-            // and must have been evicted — the live file never is.
-            let (_, cache) = client.json(reqwest::Method::GET, "/v1/cache", None).await;
+            // and must have made room, by shrinking or by going altogether.
+            // The live file never does: E03 just played to its end.
+            let pack_hash = pack_hash.as_deref().unwrap();
+            let mut cache = Value::Null;
+            wait_until("the cache fits its budget again", async || {
+                cache = client.json(reqwest::Method::GET, "/v1/cache", None).await.1;
+                cache["usedBytes"].as_u64().unwrap() <= cache["maxBytes"].as_u64().unwrap()
+            })
+            .await;
             let cached: Vec<&str> = cache["entries"]
                 .as_array()
                 .unwrap()
@@ -684,10 +702,11 @@ async fn playback_soak() {
                 .filter_map(|entry| entry["infoHash"].as_str())
                 .collect();
             eprintln!("cache after E03: {} used of {} budget, entries {cached:?}", cache["usedBytes"], cache["maxBytes"]);
-            assert!(
-                !cached.contains(&pack_hash.as_deref().unwrap()),
-                "closed season pack was not evicted under cache pressure"
-            );
+            let live = std::fs::metadata(&single_ep3).unwrap().len();
+            assert!(cache["usedBytes"].as_u64().unwrap() >= live, "the live episode lost pieces");
+            if !cfg!(any(target_os = "linux", target_os = "macos")) {
+                assert!(!cached.contains(&pack_hash), "closed season pack was not evicted under cache pressure");
+            }
         }
     }
 

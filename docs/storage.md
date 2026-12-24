@@ -54,8 +54,19 @@ Rules that keep it safe:
 - Every Core holds a shared lock on `torrent-meta/<hash>.torrent` for the
   sources it manages; trimming needs the exclusive lock and skips the source
   otherwise. A released Core and a dev Core can share this folder, and unlike
-  a deleted file, a hole shows through handles that are already open.
+  a deleted file, a hole shows through handles that are already open. Cores
+  up to 0.0.47 take no lock, so nothing is trimmed while a Core listens on
+  the other port (`beside_another_core`).
 - Holes are tried on a scratch file first. Where they do not work (exFAT and
   some network drives, and Windows for now) nothing is trimmed.
 - Playing a trimmed title downloads what is missing again. rqbit fetches what
   is ahead of the viewer first and what is behind them last.
+
+## What else Core keeps
+
+All of it is cleared with the cache, small, and capped:
+
+- `torrent-meta/` — saved `.torrent` files, and per source the probe result,
+  keyframe index and useful peers (see [playback.md](playback.md)).
+- `catalog-cache/` — TMDB, stream-list and subtitle-list answers, gzipped, 48 MiB
+  at most (see [player-and-library.md](player-and-library.md)).
