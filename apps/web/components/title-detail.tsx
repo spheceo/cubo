@@ -31,9 +31,12 @@ export function SectionLabel({ children }: { children: React.ReactNode }) {
 export function TitleDetail({
   details,
   episodes,
+  partial = false,
 }: {
   details: MediaDetails;
   episodes: Episode[];
+  /** Only what the card knew so far; the rest is on its way. */
+  partial?: boolean;
 }) {
   const backdrop = backdropUrl(details.backdropPath, 'w1280');
   const year = details.releaseDate.slice(0, 4);
@@ -120,10 +123,10 @@ export function TitleDetail({
             ) : null}
           </div>
 
-          {details.genres.length > 0 ? (
+          {partial || details.genres.length > 0 ? (
             <div className="flex flex-col gap-3">
               <SectionLabel>GENRES</SectionLabel>
-              <div className="flex flex-wrap gap-3">
+              <div className="flex min-h-10 flex-wrap gap-3">
                 {details.genres.slice(0, 3).map((genre) => (
                   <div key={genre} className="rounded-full bg-[#25252570] px-4 py-2 backdrop-blur">
                     <span>{genre}</span>

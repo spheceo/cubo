@@ -3,6 +3,7 @@ import { useQuery } from '@tanstack/react-query';
 import { CatalogError } from '@/components/catalog-error';
 import { CatalogLanding } from '@/components/catalog-landing';
 import { HeroSkeleton, MediaRowsSkeleton } from '@/components/page-skeletons';
+import { partialDetails } from '@/lib/partial-details';
 import { useFeaturedTitle } from '@/lib/use-featured-title';
 import { tmdbQueries } from '@/lib/queries';
 import { useDocumentTitle } from '@/lib/use-document-title';
@@ -38,6 +39,7 @@ export function CatalogPage({ mediaType }: { mediaType: MediaType }) {
   const featured = useQuery({
     ...tmdbQueries.details(mediaType, featuredId ?? 0),
     enabled: featuredId != null,
+    placeholderData: featuredTitle ? partialDetails(featuredTitle) : undefined,
   });
 
   const error = trending.error ?? current.error ?? popular.error ?? topRated.error;
@@ -63,6 +65,7 @@ export function CatalogPage({ mediaType }: { mediaType: MediaType }) {
     <CatalogLanding
       mediaType={mediaType}
       featured={featured.data ?? null}
+      featuredPartial={featured.isPlaceholderData}
       sections={[
         { title: trendingTitle, items: trending.data },
         { title: currentTitle, items: current.data },

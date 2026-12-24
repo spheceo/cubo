@@ -28,7 +28,16 @@ export function HeroTitle({ title }: { title: string }) {
   );
 }
 
-export function FeaturedHero({ item, kind: kindOverride }: { item: MediaDetails; kind?: string }) {
+export function FeaturedHero({
+  item,
+  kind: kindOverride,
+  partial = false,
+}: {
+  item: MediaDetails;
+  kind?: string;
+  /** Only what the list knew so far; the rest is on its way. */
+  partial?: boolean;
+}) {
   const artworkRef = useRef<HTMLImageElement>(null);
   const titleRef = useRef<HTMLDivElement>(null);
   const detailsRef = useRef<HTMLDivElement>(null);
@@ -164,6 +173,10 @@ export function FeaturedHero({ item, kind: kindOverride }: { item: MediaDetails;
                   initialSeason={resumeSeason}
                   size="md"
                 />
+              ) : partial && item.mediaType === 'tv' ? (
+                // Holds the Episodes button's place, so the ones after it do
+                // not move from under the pointer.
+                <div aria-hidden="true" className="h-12 w-[129px] rounded-full bg-surface" />
               ) : null}
               <WatchLaterButton item={watchLaterItem(item)} />
               <Link
