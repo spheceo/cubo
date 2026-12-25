@@ -2,7 +2,7 @@ use std::{collections::HashSet, net::SocketAddr, sync::Arc};
 
 use anyhow::Context;
 use buffers::ByteBufOwned;
-use futures::{Stream, StreamExt, stream::FuturesUnordered};
+use futures::{Stream, StreamExt, future::BoxFuture, stream::FuturesUnordered};
 use librqbit_core::torrent_metainfo::TorrentMetaV1Info;
 use tracing::{Instrument, debug, debug_span};
 
@@ -35,6 +35,11 @@ pub async fn read_metainfo_from_peer_receiver<A: Stream<Item = SocketAddr> + Unp
     peer_connection_options: Option<PeerConnectionOptions>,
     connector: Arc<StreamConnector>,
     client_name_and_version: String,
+    // The same metadata from elsewhere (already verified against info_hash),
+    // raced against the peers. Peers found meanwhile are kept either way.
+    mut elsewhere: Option<
+        BoxFuture<'static, Option<(TorrentMetaV1Info<ByteBufOwned>, ByteBufOwned)>>,
+    >,
 ) -> ReadMetainfoResult<A> {
     let mut seen = HashSet::<SocketAddr>::new();
     let mut addrs = addrs_stream;
@@ -76,11 +81,18 @@ pub async fn read_metainfo_from_peer_receiver<A: Stream<Item = SocketAddr> + Unp
     let mut addrs_completed = false;
 
     loop {
-        if addrs_completed && unordered.is_empty() {
+        if addrs_completed && unordered.is_empty() && elsewhere.is_none() {
             return ReadMetainfoResult::ChannelClosed { seen };
         }
 
         tokio::select! {
+            found = async { elsewhere.as_mut().expect("checked by the guard").await }, if elsewhere.is_some() => {
+                elsewhere = None;
+                if let Some((info, info_bytes)) = found {
+                    return ReadMetainfoResult::Found { info, info_bytes, seen, rx: addrs };
+                }
+            }
+
             done = unordered.next(), if !unordered.is_empty() => {
                 match done {
                     Some(Ok((info, info_bytes))) => return ReadMetainfoResult::Found { info, info_bytes, seen, rx: addrs },
@@ -146,6 +158,7 @@ mod tests {
             None,
             Arc::new(StreamConnector::new(Default::default()).await.unwrap()),
             crate::client_name_and_version().to_owned(),
+            None,
         )
         .await
         {

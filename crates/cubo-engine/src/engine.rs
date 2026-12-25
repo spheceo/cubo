@@ -33,6 +33,7 @@ use tower_http::trace::TraceLayer;
 use uuid::Uuid;
 
 use crate::cache;
+use crate::catalog_cache::CatalogCache;
 use crate::pairing::{PairAttempt, PairingManager};
 use crate::paths::home_dir;
 use crate::preview::PreviewRequest;
@@ -45,6 +46,7 @@ use crate::system;
 use crate::transcode::{
     align_credits_to_chapters, align_intro_to_chapters, chapter_sections, chapter_skip_segments, SkipSegment, TranscodeManager,
 };
+use crate::trim;
 use crate::update::UpdateManager;
 
 /// The installed Core (release builds, `cubo persist`) always owns 8765.
@@ -55,6 +57,8 @@ pub const DEV_CORE_PORT: u16 = 8764;
 /// This build's slot. There is no scanning: a busy slot means that Core is
 /// already running, and starting a second one is refused.
 pub const CORE_PORT: u16 = if cfg!(debug_assertions) { DEV_CORE_PORT } else { PROD_CORE_PORT };
+/// Where the other kind of Core would be, working on the same data folder.
+const OTHER_CORE_PORT: u16 = if cfg!(debug_assertions) { PROD_CORE_PORT } else { DEV_CORE_PORT };
 /// Persist often starts at login before Tailscale has an address. Retry soon,
 /// then keep polling so a later connect still gets :8765 on the tailnet IP.
 const TAILSCALE_REBIND_FIRST: Duration = Duration::from_secs(2);
@@ -110,6 +114,9 @@ struct BridgeState {
     /// Core-owned playback sessions (the rebuilt playback pipeline).
     sessions: Arc<SessionManager>,
     previews: Arc<crate::preview::PreviewManager>,
+    catalog: Arc<CatalogCache>,
+    /// Port to look for another Core on this data folder before trimming.
+    other_core: Option<u16>,
 }
 
 impl BridgeState {
@@ -263,7 +270,10 @@ pub async fn start(download_dir: PathBuf) -> Result<u16, String> {
                 previews: Arc::new(crate::preview::PreviewManager::new(
                     sessions_dir.with_file_name("preview-clips"),
                 )),
+                catalog: CatalogCache::new(sessions_dir.with_file_name("catalog-cache")),
+                other_core: Some(OTHER_CORE_PORT),
             };
+            tokio::spawn(crate::catalog::keep_warm(state.client.clone(), state.catalog.clone()));
             let router = bridge_router(state.clone());
 
             let maintenance_state = state.clone();
@@ -1355,6 +1365,7 @@ async fn clear_cache(State(state): State<BridgeState>, headers: HeaderMap) -> Re
 async fn empty_cache(state: &BridgeState, download_dir: &std::path::Path) -> Result<(), String> {
     state.sessions.close_all().await;
     state.sessions.clear_metadata();
+    state.catalog.clear();
     state.transcode.clear_cache().await;
     delete_all_torrents(state).await?;
     let download_path = download_dir.to_path_buf();
@@ -1569,15 +1580,59 @@ async fn runtime_watchdog() {
     }
 }
 
+/// How often to look for titles that have settled and can shrink.
+const TRIM_EVERY: Duration = Duration::from_secs(10 * 60);
+
 async fn cache_maintenance_loop(state: BridgeState) {
+    // Not right away: whoever just started Core wants to watch something.
+    let mut trim_at = tokio::time::Instant::now() + Duration::from_secs(60);
     loop {
         tokio::time::sleep(Duration::from_secs(5)).await;
+        if tokio::time::Instant::now() >= trim_at {
+            trim_settled(&state, store::now_millis()).await;
+            trim_at = tokio::time::Instant::now() + TRIM_EVERY;
+        }
         if let Err(error) = enforce_cache_limit(&state).await {
             tracing::warn!(target: "engine", error = %error, "cache maintenance failed");
         }
         if let Err(error) = apply_download_window(&state).await {
             tracing::warn!(target: "engine", error = %error, "download window failed");
         }
+    }
+}
+
+/// Whether a second Core is running. Cores released before trimming existed do
+/// not mark what they use (`SessionManager::claim`), and a hole shows through
+/// files they have open. So nothing is trimmed next to another Core.
+async fn beside_another_core(state: &BridgeState) -> bool {
+    let Some(port) = state.other_core else {
+        return false;
+    };
+    let connect = tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port));
+    matches!(tokio::time::timeout(Duration::from_secs(1), connect).await, Ok(Ok(_)))
+}
+
+/// Shrinks titles nobody has watched for a while to what is still needed of
+/// them (see `trim`), without waiting for the budget to run out.
+async fn trim_settled(state: &BridgeState, now: u64) {
+    if beside_another_core(state).await {
+        return;
+    }
+    let _cache_operation = state.cache_swap.read().await;
+    let data = state.store.snapshot().await;
+    let unfinished = cache::unfinished_keys(&data.history, now);
+    for entry in &data.cache_entries {
+        let Some(key) = entry.media_key.as_deref() else {
+            continue;
+        };
+        state
+            .sessions
+            .trim(&entry.info_hash, &entry.files, |file, only| {
+                trim::item_for_file(&data.history, key, only, file)
+                    .filter(|item| now.saturating_sub(item.last_watched_at) >= trim::SETTLED_MS)
+                    .map(|item| trim::need_of(item, &unfinished))
+            })
+            .await;
     }
 }
 
@@ -1603,7 +1658,8 @@ async fn enforce_cache_limit(state: &BridgeState) -> Result<(), String> {
     // unless the volume is about to run out. A closed session's file is
     // otherwise ordinary cache.
     let live = state.sessions.open_info_hashes();
-    let unfinished = cache::unfinished_keys(&state.store.snapshot().await.history, store::now_millis());
+    let history = state.store.snapshot().await.history;
+    let unfinished = cache::unfinished_keys(&history, store::now_millis());
     let is_unfinished = |entry: &store::CacheEntry| {
         entry.media_key.as_ref().is_some_and(|key| unfinished.contains(key))
     };
@@ -1611,6 +1667,35 @@ async fn enforce_cache_limit(state: &BridgeState) -> Result<(), String> {
     let mut deleted_files: Vec<String> = Vec::new();
     let mut entries = snapshot.cache_entries;
     entries.sort_by_key(|entry| (is_unfinished(entry), entry.last_accessed_at));
+
+    // Shrinking comes first: a title cut to its opening frees nearly as much
+    // as deleting it, and still starts at once.
+    let may_trim = (used_bytes > snapshot.cache.max_bytes || tight) && !beside_another_core(state).await;
+    for entry in entries.iter().filter(|_| may_trim) {
+        if used_bytes <= snapshot.cache.max_bytes && !tight {
+            break;
+        }
+        let key = entry.media_key.as_deref().unwrap_or_default();
+        let freed = state
+            .sessions
+            .trim(&entry.info_hash, &entry.files, |file, only| {
+                match trim::item_for_file(&history, key, only, file) {
+                    Some(item) => Some(trim::need_of(item, &unfinished)),
+                    // The viewer is part-way through something in here, and
+                    // the name does not say what: leave it whole.
+                    None if is_unfinished(entry) => None,
+                    None => Some(trim::Need::Opening),
+                }
+            })
+            .await;
+        if freed > 0 {
+            used_bytes = cache_size(download_dir.clone()).await?;
+            let free_bytes = system::volume_free_bytes(&download_dir);
+            tight = cache::disk_is_tight(free_bytes);
+            critical = cache::disk_is_critical(free_bytes);
+        }
+    }
+
     for entry in entries {
         if used_bytes <= snapshot.cache.max_bytes && !tight {
             break;
@@ -1886,11 +1971,11 @@ async fn web_fallback(
     request: axum::extract::Request,
 ) -> Response {
     if request.uri().path().starts_with("/api/") {
-        return crate::catalog::proxy(&state.client, request).await;
+        return crate::catalog::proxy(&state.client, &state.catalog, request).await;
     }
 
     let Some(web_origin) = state.web_origin.clone() else {
-        return crate::web_static::serve(request.uri().path());
+        return crate::web_static::serve(request.uri().path(), request.headers());
     };
 
     let is_socket_upgrade = request
@@ -3526,6 +3611,8 @@ mod tests {
             previews: Arc::new(crate::preview::PreviewManager::new(
                 sessions_dir.with_file_name("preview-clips"),
             )),
+            catalog: CatalogCache::new(sessions_dir.with_file_name("catalog-cache")),
+            other_core: None,
         };
         tokio::spawn(async move {
             let service = bridge_router(state).into_make_service_with_connect_info::<SocketAddr>();
@@ -3880,6 +3967,8 @@ pub(crate) async fn spawn_test_core(root: &std::path::Path, cache_max_bytes: u64
         previews: Arc::new(crate::preview::PreviewManager::new(
             sessions_dir.with_file_name("preview-clips"),
         )),
+        catalog: CatalogCache::new(sessions_dir.with_file_name("catalog-cache")),
+            other_core: None,
     };
     let maintenance = state.clone();
     tokio::spawn(async move { cache_maintenance_loop(maintenance).await });

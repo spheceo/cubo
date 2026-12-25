@@ -1,7 +1,7 @@
 use std::{collections::HashSet, net::SocketAddr, sync::Arc};
 
 use dashmap::DashMap;
-use librqbit_core::lengths::ValidPieceIndex;
+use librqbit_core::lengths::{ChunkInfo, ValidPieceIndex};
 use parking_lot::RwLock;
 
 use crate::{
@@ -155,8 +155,20 @@ impl PeerStates {
         self.stats.inc_steals();
         self.session_stats.inc_steals();
 
-        self.with_live_mut(from_peer, "send_cancellations", |live| {
-            live.cancel_inflight_requests_for_piece(stolen_idx);
+        self.cancel_piece(from_peer, stolen_idx);
+    }
+
+    /// Withdraws every request for this piece from a peer.
+    pub(crate) fn cancel_piece(&self, peer: SocketAddr, piece: ValidPieceIndex) {
+        self.with_live_mut(peer, "send_cancellations", |live| {
+            live.cancel_inflight_requests_for_piece(piece);
+        });
+    }
+
+    /// Withdraws the request for one chunk, if the peer has it.
+    pub(crate) fn cancel_chunk(&self, peer: SocketAddr, chunk: &ChunkInfo) {
+        self.with_live_mut(peer, "send_cancellation", |live| {
+            live.cancel_inflight_requests(|request| request == chunk);
         });
     }
 }

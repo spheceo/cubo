@@ -237,6 +237,9 @@ fn merge_two_optional_streams<T>(
     }
 }
 
+/// How many peers a paused torrent remembers.
+pub(crate) const RECENT_PEERS: usize = 48;
+
 /// Options for adding new torrents to the session.
 //
 // Serialize/deserialize is for Tauri.
@@ -291,7 +294,16 @@ pub struct AddTorrentOptions {
 
     // Custom trackers
     pub trackers: Option<Vec<String>>,
+
+    /// For magnets: the `.torrent` file from somewhere other than the swarm,
+    /// raced against asking peers for the metadata. Ignored unless it matches
+    /// the magnet's info hash.
+    #[serde(skip)]
+    pub torrent_file: Option<TorrentFileFuture>,
 }
+
+/// Resolves to the bytes of a `.torrent` file, if it could be fetched.
+pub type TorrentFileFuture = BoxFuture<'static, Option<Bytes>>;
 
 pub struct ListOnlyResponse {
     pub info_hash: Id20,
@@ -1270,7 +1282,13 @@ impl Session {
                         "no known way to resolve peers (no DHT, no trackers, no initial_peers)",
                     )?;
                     let resolved_magnet = self
-                        .resolve_magnet(info_hash, peer_rx, &trackers, opts.peer_opts)
+                        .resolve_magnet(
+                            info_hash,
+                            peer_rx,
+                            &trackers,
+                            opts.peer_opts,
+                            opts.torrent_file.take(),
+                        )
                         .await?;
 
                     // Add back seen_peers into the peer stream, as we consumed some peers
@@ -1376,6 +1394,7 @@ impl Session {
                 session: Arc::downgrade(self),
                 magnet_name: name,
                 client_name_and_version: self.client_name_and_version.clone(),
+                recent_peers: Default::default(),
             });
 
             let initializing = Arc::new(TorrentStateInitializing::new(
@@ -1533,7 +1552,13 @@ impl Session {
             t.shared().trackers.iter().cloned().collect(),
             announce,
             t.shared().options.force_tracker_interval,
-            t.shared().options.initial_peers.clone(),
+            // Peers that were useful before a pause first: finding them again
+            // through trackers and the DHT takes seconds.
+            t.known_peers(RECENT_PEERS)
+                .into_iter()
+                .chain(t.shared().options.initial_peers.iter().copied())
+                .unique()
+                .collect(),
             is_private,
         )
     }
@@ -1652,7 +1677,16 @@ impl Session {
         peer_rx: PeerStream,
         trackers: &[url::Url],
         peer_opts: Option<PeerConnectionOptions>,
+        torrent_file: Option<TorrentFileFuture>,
     ) -> anyhow::Result<ResolveMagnetResult> {
+        let elsewhere = torrent_file.map(|file| {
+            async move {
+                let parsed = torrent_from_bytes(file.await?).ok()?;
+                (parsed.meta.info_hash == info_hash)
+                    .then_some((parsed.meta.info.data, parsed.meta.info.raw_bytes))
+            }
+            .boxed()
+        });
         match read_metainfo_from_peer_receiver(
             self.peer_id,
             info_hash,
@@ -1661,6 +1695,7 @@ impl Session {
             Some(self.merge_peer_opts(peer_opts)),
             self.connector.clone(),
             self.client_name_and_version.clone(),
+            elsewhere,
         )
         .await
         {

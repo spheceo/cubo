@@ -14,8 +14,8 @@
   isolation.
 - `packages/core` — shared TypeScript types + TMDB/Torrentio client.
 - `packages/ui` — shared presentational components and theme tokens.
-- `vendor/librqbit` — rqbit 9.0.1 with Cubo's piece-bitfield extensions
-  (`CUBO-PATCH.md`). When upgrading rqbit, port them and run `just soak`.
+- `vendor/librqbit` — rqbit 9.0.1 with Cubo's extensions (piece bitfield,
+  streaming order; `CUBO-PATCH.md`). When upgrading rqbit, port them and run `just soak`.
 
 ## Core ports
 
@@ -44,6 +44,10 @@ lists recipes. `just dev` starts Cubo Core (`cargo run -p cubo-cli -- serve
   `build`)
 - `just check` and `just test` in the workspace root
 - Web unit tests: `bun test` in `apps/web`
+- `just bench-startup` — first-frame times over a simulated swarm; the knobs
+  (peer speeds, round trip, piece size, bitrate, resume position) are listed
+  in `startup_bench.rs`. Run it before and after touching session start,
+  the segment plan, or rqbit's piece picking.
 - `just soak` — playback soak against a local swarm (slow; run after
   touching sessions, the remuxer, or rqbit)
 

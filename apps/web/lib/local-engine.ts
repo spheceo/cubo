@@ -662,6 +662,8 @@ export function prefetchSource(
     title?: string;
     fileIndex?: number | null;
     hevc: boolean;
+    /** Where playback would go on: that part is warmed, not the opening. */
+    resumeSeconds?: number;
   },
 ): void {
   if (!engine.sessions) return;
@@ -752,7 +754,8 @@ export async function waitForSession(
       if (status.error?.code === 'disk_full') throw new InsufficientStorageError(message);
       throw new SessionFailedError(status.error?.code ?? 'failed', message);
     }
-    await delayUnthrottled(attempts < 30 ? 100 : 250, signal);
+    // A source Core already knows is ready in well under 200 ms.
+    await delayUnthrottled(attempts < 10 ? 30 : attempts < 40 ? 100 : 250, signal);
     attempts += 1;
   }
 }

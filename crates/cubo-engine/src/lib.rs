@@ -3,6 +3,7 @@
 
 pub mod cache;
 pub mod catalog;
+mod catalog_cache;
 pub mod engine;
 pub mod fmp4;
 pub mod logging;
@@ -14,14 +15,18 @@ pub mod preview;
 pub mod remuxer;
 pub mod segment_plan;
 pub mod session;
+mod source_memory;
 #[cfg(test)]
 mod soak_tests;
+#[cfg(test)]
+mod startup_bench;
 pub mod store;
 pub mod subtitle_sync;
 pub mod system;
 #[cfg(test)]
 mod test_support;
 pub mod transcode;
+mod trim;
 pub mod update;
 pub mod web_static;
 

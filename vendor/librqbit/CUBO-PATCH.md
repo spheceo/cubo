@@ -10,5 +10,24 @@ whole rqbit session. On restart, Cubo re-adds saved torrent metadata and rqbit
 checks representative pieces before trusting the saved bitfield. Deleting a
 torrent's files also removes its bitfield.
 
+For streaming, which upstream leaves to one peer per piece:
+
+- `piece_tracker.rs`: pieces an open stream reads next are shared between all
+  peers block by block (`pick_urgent_block`), late blocks are requested again
+  from faster peers, requests in flight follow each peer's speed
+  (`request_window`), and pieces ahead of open streams are queued before the
+  rest. Contributors to a shared piece with a bad hash must prove themselves
+  alone before one is banned. The rules are unit tested in that file. This
+  crate is not a workspace member, so run `cargo test --lib` in a copy of
+  this folder outside the repo.
+- `torrent_state/live`: requesters ask for urgent blocks first and wake every
+  250 ms while a stream is open; duplicate blocks are cancelled; the piece
+  record is flushed every 2 s instead of every 16 MiB.
+- `dht_utils.rs`, `session.rs`: a magnet's metadata can be raced against a
+  `.torrent` from elsewhere (`AddTorrentOptions::torrent_file`), checked
+  against the info hash.
+- A paused torrent remembers the peers that delivered and dials them first
+  when it resumes (`known_peers`).
+
 When upgrading rqbit, port these extensions and run the workspace tests and
 the local-swarm playback soak (`just soak`).
