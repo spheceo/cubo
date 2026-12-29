@@ -61,11 +61,14 @@ test:
 soak:
     cargo test -p cubo-engine --release playback_soak -- --ignored --nocapture
 
+# Benchmark MKV and MP4 startup, resume and reopening after a Core restart
+bench-startup:
+    cargo test -p cubo-engine --release startup_bench -- --ignored --nocapture
+
+# Benchmark a two-source race with Home prefetch and a slow local swarm
+bench-source-race:
+    cargo test -p cubo-engine --release source_race_bench -- --ignored --nocapture
+
 # Cubo Player.app (macOS, Apple Silicon) in target/player
 player-app:
     scripts/player-app.sh
-
-# How long Play takes against a slow, uneven local swarm: cold, reopened,
-# and after a Core restart (see startup_bench.rs for the knobs).
-bench-startup:
-    cargo test -p cubo-engine --release startup_bench -- --ignored --nocapture

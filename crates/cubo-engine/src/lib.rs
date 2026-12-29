@@ -19,6 +19,8 @@ mod source_memory;
 #[cfg(test)]
 mod soak_tests;
 #[cfg(test)]
+mod source_race_bench;
+#[cfg(test)]
 mod startup_bench;
 pub mod store;
 pub mod subtitle_sync;

@@ -17,6 +17,8 @@
 
 use std::collections::HashSet;
 use std::ops::Range;
+#[cfg(unix)]
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
 
 use crate::store::LibraryItem;
@@ -127,6 +129,8 @@ fn needed_bytes(need: Need, len: u64, map: &[(f64, u64)]) -> Vec<Range<u64>> {
 #[derive(Debug, Clone)]
 struct TrimFile {
     path: PathBuf,
+    #[cfg(unix)]
+    identity: (u64, u64),
     /// Where it sits in the torrent.
     bytes: Range<u64>,
 }
@@ -169,6 +173,7 @@ impl Trim {
             return None;
         }
 
+        let root = download_dir.canonicalize().ok()?;
         let recorded: Vec<PathBuf> = recorded
             .iter()
             .map(PathBuf::from)
@@ -191,7 +196,26 @@ impl Trim {
             let wanted = path.and_then(|path| Some((path, need(index, path, recorded.len() == 1)?)));
             let ranges = match wanted {
                 Some((path, (need, map))) => {
-                    files.push(TrimFile { path: path.clone(), bytes: bytes.clone() });
+                    // A hole changes the underlying file for every name it
+                    // has. Don't follow links or trim another copy's bytes.
+                    let relative = path.strip_prefix(download_dir).ok()?;
+                    if path.canonicalize().ok()? != root.join(relative) {
+                        return None;
+                    }
+                    let metadata = path.symlink_metadata().ok()?;
+                    if !metadata.is_file() || map.iter().any(|(_, offset)| *offset > file.details.len) {
+                        return None;
+                    }
+                    #[cfg(unix)]
+                    if metadata.nlink() != 1 {
+                        return None;
+                    }
+                    files.push(TrimFile {
+                        path: path.clone(),
+                        #[cfg(unix)]
+                        identity: (metadata.dev(), metadata.ino()),
+                        bytes: bytes.clone(),
+                    });
                     needed_bytes(need, file.details.len, &map)
                 }
                 None => vec![0..file.details.len],
@@ -259,7 +283,17 @@ impl Trim {
         }
 
         for file in &self.files {
-            let handle = std::fs::OpenOptions::new().write(true).open(&file.path)?;
+            let mut options = std::fs::OpenOptions::new();
+            #[cfg(unix)]
+            options.custom_flags(libc::O_NOFOLLOW);
+            let handle = options.write(true).open(&file.path)?;
+            #[cfg(unix)]
+            {
+                let metadata = handle.metadata()?;
+                if metadata.nlink() != 1 || (metadata.dev(), metadata.ino()) != file.identity {
+                    return Err(std::io::Error::other("cache file changed during trim"));
+                }
+            }
             let mut piece = 0;
             while piece < self.kept.len() {
                 let first = piece;
@@ -286,7 +320,6 @@ impl Trim {
 
 #[cfg(unix)]
 fn allocated(path: &Path) -> u64 {
-    use std::os::unix::fs::MetadataExt;
     path.metadata().map_or(0, |meta| meta.blocks().saturating_mul(512))
 }
 
@@ -333,11 +366,14 @@ fn punch_hole(_file: &std::fs::File, _offset: u64, _length: u64) -> std::io::Res
 /// drives often cannot). Tried on a scratch file, so that no piece is given up
 /// for space that would not come back.
 pub fn is_supported(dir: &Path) -> bool {
-    let path = dir.join(format!(".cubo-hole-{}", std::process::id()));
+    use std::io::Write;
+    let path = dir.join(format!(".cubo-hole-{}", uuid::Uuid::new_v4()));
+    let Ok(file) = std::fs::File::create_new(&path) else {
+        return false;
+    };
     let attempt = || -> std::io::Result<bool> {
         const SIZE: u64 = 1024 * 1024;
-        std::fs::write(&path, vec![1u8; SIZE as usize])?;
-        let file = std::fs::OpenOptions::new().write(true).open(&path)?;
+        (&file).write_all(&vec![1u8; SIZE as usize])?;
         file.sync_all()?;
         let before = allocated(&path);
         punch_hole(&file, SIZE / 4, SIZE / 2)?;
@@ -349,6 +385,7 @@ pub fn is_supported(dir: &Path) -> bool {
             && allocated(&path) < before)
     };
     let supported = attempt().unwrap_or(false);
+    drop(file);
     let _ = std::fs::remove_file(&path);
     supported
 }
@@ -544,6 +581,23 @@ mod tests {
             let again = source.plan(|_| Some(Need::Opening)).expect("the space is still taken");
             assert!(again.apply().unwrap() >= 43 * MIB);
             source.assert_record_is_true();
+        }
+
+        #[tokio::test]
+        async fn a_trim_never_modifies_a_linked_or_replaced_file() {
+            let source = downloaded(&[30.0]).await;
+            let path = Path::new(&source.files[0]);
+            let outside = source.root.join("other.mkv");
+            let trim = source.plan(|_| Some(Need::Opening)).unwrap();
+            std::fs::hard_link(path, &outside).unwrap();
+            assert!(source.plan(|_| Some(Need::Opening)).is_none());
+            std::fs::remove_file(path).unwrap();
+            std::os::unix::fs::symlink(&outside, path).unwrap();
+            assert!(source.plan(|_| Some(Need::Opening)).is_none());
+            std::fs::remove_file(path).unwrap();
+            std::fs::copy(&outside, path).unwrap();
+            assert!(trim.apply().is_err());
+            assert_eq!(std::fs::read(path).unwrap(), std::fs::read(outside).unwrap());
         }
 
         #[tokio::test]

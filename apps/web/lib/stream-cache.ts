@@ -6,6 +6,7 @@
  */
 import type { MediaType, Stream } from '@cubo/core';
 import { queryClient, streamQueries } from './queries';
+import { isAccessibilityRelease } from './stream-select';
 
 const STORAGE_KEY = 'cubo.streams.v1';
 const MAX_TITLES = 60;
@@ -58,12 +59,14 @@ export function fetchStreams(
   const key = storageKey(mediaType, imdbId, season, episode);
   const fresh = queryClient
     .fetchQuery(streamQueries.streams(mediaType, imdbId, season, episode))
-    .then((streams) => {
+    .then((found) => {
+      const streams = found.filter((stream) => !isAccessibilityRelease(stream));
       saveStreams(key, streams);
       return streams;
     });
-  const saved = loadStreams(key);
-  if (!saved) return fresh.catch(() => [] as Stream[]);
+  // Lists saved before this filter existed may still carry them.
+  const saved = loadStreams(key)?.filter((stream) => !isAccessibilityRelease(stream));
+  if (!saved?.length) return fresh.catch(() => [] as Stream[]);
   return Promise.race([
     fresh.then((streams) => (streams.length > 0 ? streams : saved)).catch(() => saved),
     new Promise<Stream[]>((resolve) => window.setTimeout(() => resolve(saved), SLOW_LOOKUP_MS)),

@@ -102,6 +102,11 @@ re-encodes it; the player decodes on the viewing Mac.
 
 ## Swarm
 
+- A stream waiting for pieces must leave rqbit's disk permits available to
+  writers. Eight waiting streams used to block every download. The regression
+  test is `many_waiting_readers_do_not_starve_the_download`.
+- The incoming listener handles each failed handshake and continues to
+  process pending connections even when no new peer connects.
 - What a stream reads next (8 MiB, at least two pieces) is fetched by every
   peer together, block by block, earliest piece first. rqbit gives each
   whole piece to one peer; with 4 MiB pieces and an ordinary swarm the first
@@ -219,9 +224,9 @@ first-frame latency, browser seek behavior, or actual audio language. Cold
 startup still depends on peer availability. A/V sync, playlist mapping, and
 segment-cache behavior remain load-bearing. `just soak` runs a real Core
 against a local swarm with a virtual player (see `soak_tests.rs`).
-`just bench-startup` times first frames (cold, reopened, after a restart)
-against slow, uneven, distant peers. Compare its numbers before and after a
-change, not with a real swarm.
+`just bench-startup` times the first media response for a single source
+on a simulated swarm. `just bench-source-race` also measures competing
+sources and the effects of Home prefetch. Both stop before browser decode.
 
 ## Open work
 
@@ -234,4 +239,6 @@ change, not with a real swarm.
   pure-Rust VAD + FFT cross-correlation, zero extra torrent reads).
   Remaining validation: test audio-sync accuracy across noisy action/music
   scenes and consider embedded MKV/MP4 text subtitle extraction as a
-  follow-up.
+  follow-up. Both audio extractors currently use the first audio track.
+  Check the selected track, confirm large shifts against a second audio
+  window and revisit cached offsets. One 11.9 s sample produced a −107.68 s shift.

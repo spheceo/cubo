@@ -51,6 +51,11 @@ Rules that keep it safe:
 - Only idle sources: no session (failed ones count), prefetch or warm
   torrent. rqbit forgets the torrent first, so the next session reads the new
   record, as after a restart.
+- Trimming skips symlinks, hard-linked files and out-of-bounds index offsets.
+  The open file must still match the file selected for trimming.
+- If trimming frees too little, eviction rechecks for open sessions and
+  uses the info hash to remove the entry. The numeric torrent ID may
+  already have been cleared during the same pass.
 - Every Core holds a shared lock on `torrent-meta/<hash>.torrent` for the
   sources it manages; trimming needs the exclusive lock and skips the source
   otherwise. A released Core and a dev Core can share this folder, and unlike

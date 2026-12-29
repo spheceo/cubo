@@ -1657,7 +1657,6 @@ async fn enforce_cache_limit(state: &BridgeState) -> Result<(), String> {
     // budget, a tight disk (someone else's files) does not take those
     // unless the volume is about to run out. A closed session's file is
     // otherwise ordinary cache.
-    let live = state.sessions.open_info_hashes();
     let history = state.store.snapshot().await.history;
     let unfinished = cache::unfinished_keys(&history, store::now_millis());
     let is_unfinished = |entry: &store::CacheEntry| {
@@ -1700,19 +1699,21 @@ async fn enforce_cache_limit(state: &BridgeState) -> Result<(), String> {
         if used_bytes <= snapshot.cache.max_bytes && !tight {
             break;
         }
-        if live.contains(&entry.info_hash) {
+        // Trimming may take long enough for playback to open another title.
+        if state.sessions.open_info_hashes().contains(&entry.info_hash) {
             continue;
         }
         if is_unfinished(&entry) && used_bytes <= snapshot.cache.max_bytes && !critical {
             continue;
         }
-        let id = cache_entry_id(&entry);
+        // A trim detaches the torrent and clears its numeric id in the
+        // store. The hash still identifies this entry throughout the pass.
+        let id = &entry.info_hash;
         // Delete through rqbit when it still knows the torrent, and always
         // remove the recorded files — after a restart only the files exist.
-        if rqbit_delete(state, &id).await.is_ok() {
+        if rqbit_delete(state, id).await.is_ok() {
             tracing::info!(
                 target: "engine",
-                id,
                 info_hash = %entry.info_hash,
                 used_bytes,
                 max_bytes = snapshot.cache.max_bytes,
@@ -1725,7 +1726,7 @@ async fn enforce_cache_limit(state: &BridgeState) -> Result<(), String> {
                 continue;
             }
             deleted_files.extend(entry.files.iter().cloned());
-            state.store.remove_cache_entry(&id).await?;
+            state.store.remove_cache_entry(id).await?;
             used_bytes = cache_size(download_dir.clone()).await?;
             let free_bytes = system::volume_free_bytes(&download_dir);
             tight = cache::disk_is_tight(free_bytes);
@@ -1769,13 +1770,6 @@ async fn enforce_cache_limit(state: &BridgeState) -> Result<(), String> {
     tokio::task::spawn_blocking(move || reclaim_untracked(&download_dir, max_bytes, &tracked_roots))
         .await
         .map_err(|error| error.to_string())?
-}
-
-fn cache_entry_id(entry: &store::CacheEntry) -> String {
-    entry
-        .torrent_id
-        .map(|value| value.to_string())
-        .unwrap_or_else(|| entry.info_hash.clone())
 }
 
 /// Only playback sessions and prefetch warm-ups may transfer. Cached torrents
@@ -3968,7 +3962,7 @@ pub(crate) async fn spawn_test_core(root: &std::path::Path, cache_max_bytes: u64
             sessions_dir.with_file_name("preview-clips"),
         )),
         catalog: CatalogCache::new(sessions_dir.with_file_name("catalog-cache")),
-            other_core: None,
+        other_core: None,
     };
     let maintenance = state.clone();
     tokio::spawn(async move { cache_maintenance_loop(maintenance).await });

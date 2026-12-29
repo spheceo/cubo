@@ -650,6 +650,10 @@ impl SessionManager {
     /// A torrent's files were deleted: its saved piece record would now
     /// claim pieces that are gone.
     pub fn forget_pieces(&self, info_hash: &str) {
+        // Eviction also ends our claim on this source. Otherwise a long-lived
+        // Core keeps an open file and a shared lock for every evicted title.
+        self.claims.lock().unwrap().remove(info_hash);
+        self.peers_saved.lock().unwrap().remove(info_hash);
         let _ = std::fs::remove_file(self.piece_state_dir.join(format!("{info_hash}.bitv")));
     }
 

@@ -44,10 +44,14 @@ lists recipes. `just dev` starts Cubo Core (`cargo run -p cubo-cli -- serve
   `build`)
 - `just check` and `just test` in the workspace root
 - Web unit tests: `bun test` in `apps/web`
-- `just bench-startup` — first-frame times over a simulated swarm; the knobs
-  (peer speeds, round trip, piece size, bitrate, resume position) are listed
-  in `startup_bench.rs`. Run it before and after touching session start,
-  the segment plan, or rqbit's piece picking.
+- `just bench-startup` measures time to first media for MKV and MP4 on a
+  simulated swarm. See `startup_bench.rs` for peer speeds, round trip, piece
+  size, bitrate and resume position. Compare runs before and after changing
+  session start, the segment plan or rqbit's piece picking.
+- `just bench-source-race` tests two competing sources with and without
+  Home prefetch, Continue Watching and a Core restart. It needs 1–2 GB
+  free in `TMPDIR`. Set `CUBO_BENCH_ONLY=fresh` for just the first race.
+  See `source_race_bench.rs` for the simulated peer settings.
 - `just soak` — playback soak against a local swarm (slow; run after
   touching sessions, the remuxer, or rqbit)
 

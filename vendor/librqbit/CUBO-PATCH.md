@@ -28,6 +28,11 @@ For streaming, which upstream leaves to one peer per piece:
   against the info hash.
 - A paused torrent remembers the peers that delivered and dials them first
   when it resumes (`known_peers`).
+- An open file stream no longer holds a blocking permit for its whole life.
+  Writing received chunks needs the same 8 permits, so 8 streams waiting for
+  pieces stopped every download.
+- The incoming listener handles failed handshakes instead of leaving the
+  others unanswered until the next connection.
 
 When upgrading rqbit, port these extensions and run the workspace tests and
 the local-swarm playback soak (`just soak`).

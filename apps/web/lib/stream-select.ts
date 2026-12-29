@@ -93,7 +93,30 @@ const STEREO_3D_RE =
 /** RiffTrax releases can default to commentary even when they also carry
  *  the feature soundtrack and Torrentio labels them English. */
 const ALTERNATE_SOUNDTRACK_RE =
-  /(?:^|[\W_])(?:rifftrax|(?:commentary|audio[ ._-]+description)[ ._-]+only)(?=$|[\W_])/i;
+  /(?:^|[\W_])(?:rifftrax|commentary[ ._-]+only)(?=$|[\W_])/i;
+
+/** Accessibility editions: a narrator describing the action (audio
+ *  description) or a signer burned into the corner of the picture. Release
+ *  groups post them beside the plain episode ("… with Audio Description",
+ *  "… with ASL") and nothing else tells them apart. The words are specific
+ *  enough not to catch titles such as "Signs" or "Ad Astra"; a bare "AD" or
+ *  "Signed" only counts as a bracketed tag. */
+const ACCESSIBILITY_RE = new RegExp(
+  '(?:^|[\\W_])(?:'
+    + 'audio[ ._-]*(?:descriptions?|described)|described[ ._-]+(?:audio|video)'
+    + '|descriptive[ ._-]+(?:audio|video|narration)'
+    + '|(?:american|british|australian|irish)?[ ._-]*sign[ ._-]+language|sign[ ._-]+(?:interpreted|interpreter)'
+    + '|bsl|auslan|(?:with|in|\\+)[ ._-]+asl|asl[ ._-]+(?:version|edition|interpreted|interpretation|signed)'
+    + '|signed[ ._-]+(?:version|edition)|(?:bbc|itv|repeat)[ ._-]+signed'
+    + ')(?=$|[\\W_])|[[(](?:ad|asl|signed)[\\])]',
+  'i',
+);
+
+/** Audio-described and signed releases are never offered: not to automatic
+ *  playback, previews or prefetch, and not in the source list. */
+export function isAccessibilityRelease(stream: Stream): boolean {
+  return ACCESSIBILITY_RE.test(streamHint(stream));
+}
 
 /** Torrentio marks stream languages with country-flag emoji — a far stronger
  *  dub signal than release-name tokens, since English-original releases
@@ -496,5 +519,6 @@ export function isAutomaticSource(stream: Stream, nativeLanguage: AudioTarget): 
     && capturedReleaseRank(stream) === 0
     && stereo3dRank(stream) === 0
     && !ALTERNATE_SOUNDTRACK_RE.test(streamHint(stream))
+    && !isAccessibilityRelease(stream)
     && audioLanguageRank(stream, nativeLanguage) < 3;
 }
