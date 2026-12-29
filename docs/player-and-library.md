@@ -208,7 +208,24 @@
   still (nearest the picked one first, two at a time) so stepping along
   it never waits on the network.
 - Pages fade in when the path changes (`.route-enter`, opacity only:
-  a transform would trap fixed overlays inside the page).
+  a transform would trap fixed overlays inside the page). Keep it short
+  (200 ms): the page is usually ready before the fade is over.
+- Pages open with what is already known, never a skeleton that waits for
+  more. A title page shows the card's name, artwork, rating and synopsis
+  (`lib/partial-details.ts`) and fills in seasons, runtime and genres; the
+  Home and catalog heroes do the same from their lists. Leave room for what
+  is still coming so nothing moves. The one exception is a show whose last
+  episode was finished: Play means the next one, which only the full
+  details name.
+- Core answers catalog requests from disk (`catalog_cache.rs`): at once if
+  it has an answer, refreshing old ones behind the scenes (after an hour for
+  TMDB, five minutes for stream lists) and standing in for a service that is
+  slow or down. Titles looked at in the last three days are kept up to date.
+  Search terms are never written down. An old answer carries
+  `x-cubo-stale: 1`; a title page then asks again after two seconds and
+  updates in place, everything else waits for the next visit so nothing
+  changes under the viewer (`lib/stale-answers.ts`).
+- The player's code and hls.js load while Home or a title page is idle.
 - "Your services" are the services the viewer picked, in their order,
   stored locally (`lib/streaming-services.ts`) and managed in the
   Library's "Your services" section (Home's row is only the tiles: no edit

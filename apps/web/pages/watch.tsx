@@ -33,7 +33,9 @@ export function WatchPage() {
 
   const season = useQuery({
     ...tmdbQueries.season(id, resolvedSeason ?? 1),
-    enabled: valid && mediaType === 'tv' && details.data != null,
+    // Beside the details, not after them, when the address names the season.
+    enabled:
+      valid && mediaType === 'tv' && (searchParams.has('season') || details.data != null),
   });
 
   useDocumentTitle(details.data ? `Watch ${details.data.title}` : 'Watch');

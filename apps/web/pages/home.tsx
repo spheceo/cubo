@@ -11,6 +11,8 @@ import { HeroSkeleton, MediaRowsSkeleton } from '@/components/page-skeletons';
 import { ServicesRow } from '@/components/services-row';
 import { WatchLaterList } from '@/components/watch-later-list';
 import { heroEntry } from '@/lib/library';
+import { partialDetails } from '@/lib/partial-details';
+import { preloadPlayer } from '@/lib/preload-player';
 import { warmPreviewClip } from '@/lib/preview-clip';
 import { useFeaturedTitle } from '@/lib/use-featured-title';
 import { tmdbQueries } from '@/lib/queries';
@@ -29,7 +31,10 @@ export function HomePage() {
   const featured = useQuery({
     ...tmdbQueries.details(featuredTitle?.mediaType ?? 'movie', featuredId ?? 0),
     enabled: featuredId != null,
+    // The list already has its name, artwork and synopsis.
+    placeholderData: featuredTitle ? partialDetails(featuredTitle) : undefined,
   });
+  const featuredDetails = featured.isPlaceholderData ? undefined : featured.data;
 
   // Something in progress takes the hero: the highest card in Continue
   // Watching with something to play. A show gets the episode strip, a
@@ -45,6 +50,22 @@ export function HomePage() {
   const libraryPending =
     !connectionChecked || (connection != null && (library == null || !settled));
 
+  const resumed = resumeEntry && resumeTitle.data ? { entry: resumeEntry, title: resumeTitle.data } : null;
+
+  // Proactively warm the Home featured hero's preview clip in the background
+  // as soon as its details resolve (even when Continue Watching takes the hero,
+  // or before FeaturedHero finishes waiting on the library), so visiting Home
+  // or navigating back starts the hero preview immediately from disk cache.
+  useEffect(() => {
+    if (!connection || !featuredDetails) return;
+    const timer = window.setTimeout(() => {
+      void warmPreviewClip(connection, featuredDetails);
+    }, resumed ? 2_500 : 0);
+    return () => window.clearTimeout(timer);
+  }, [connection, featuredDetails, resumed]);
+
+  useEffect(preloadPlayer, []);
+
   const error = movies.error ?? shows.error;
   if (error) {
     return (
@@ -53,20 +74,6 @@ export function HomePage() {
       />
     );
   }
-
-  const resumed = resumeEntry && resumeTitle.data ? { entry: resumeEntry, title: resumeTitle.data } : null;
-
-  // Proactively warm the Home featured hero's preview clip in the background
-  // as soon as its details resolve (even when Continue Watching takes the hero,
-  // or before FeaturedHero finishes waiting on the library), so visiting Home
-  // or navigating back starts the hero preview immediately from disk cache.
-  useEffect(() => {
-    if (!connection || !featured.data) return;
-    const timer = window.setTimeout(() => {
-      void warmPreviewClip(connection, featured.data);
-    }, resumed ? 2_500 : 0);
-    return () => window.clearTimeout(timer);
-  }, [connection, featured.data, resumed]);
 
   const loading =
     !movies.data ||
@@ -83,7 +90,7 @@ export function HomePage() {
       ) : resumed ? (
         <FeaturedHero item={resumed.title} kind="Continue Watching" />
       ) : featured.data ? (
-        <FeaturedHero item={featured.data} />
+        <FeaturedHero item={featured.data} partial={featured.isPlaceholderData} />
       ) : null}
 
       <div className="relative space-y-10 px-6 sm:px-10">

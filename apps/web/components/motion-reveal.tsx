@@ -19,7 +19,7 @@ export function MotionReveal({
       if (!target || window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
       gsap.set(target, { autoAlpha: 0, y: 22 });
       const reveal = contextSafe?.(() => {
-        gsap.to(target, { autoAlpha: 1, y: 0, duration: 0.8, ease: 'power3.out' });
+        gsap.to(target, { autoAlpha: 1, y: 0, duration: 0.45, ease: 'power3.out' });
       });
       if (!reveal) return;
       const observer = new IntersectionObserver(

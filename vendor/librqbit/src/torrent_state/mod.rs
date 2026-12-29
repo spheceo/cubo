@@ -194,6 +194,9 @@ pub struct ManagedTorrentShared {
     pub(crate) magnet_name: Option<String>,
 
     pub(crate) client_name_and_version: String,
+
+    // Useful peers from before the last pause.
+    pub(crate) recent_peers: parking_lot::Mutex<Vec<std::net::SocketAddr>>,
 }
 
 impl ManagedTorrentShared {
@@ -514,6 +517,10 @@ impl ManagedTorrent {
         let mut g = self.locked.write();
         match &g.state {
             ManagedTorrentState::Live(live) => {
+                let peers = live.useful_peers(crate::session::RECENT_PEERS);
+                if !peers.is_empty() {
+                    *self.shared.recent_peers.lock() = peers;
+                }
                 let paused = live.pause()?;
                 g.state = ManagedTorrentState::Paused(paused);
                 g.paused = true;
@@ -535,6 +542,21 @@ impl ManagedTorrent {
             }
             ManagedTorrentState::None => bail!("bug: torrent is in empty state"),
         }
+    }
+
+    /// Peers worth connecting to first next time, best first: the ones that
+    /// sent the most data, then others that accepted a connection.
+    pub fn known_peers(&self, limit: usize) -> Vec<std::net::SocketAddr> {
+        let live = self.with_state(|state| match state {
+            ManagedTorrentState::Live(live) => live.useful_peers(limit),
+            _ => Vec::new(),
+        });
+        if live.is_empty() {
+            let mut recent = self.shared.recent_peers.lock().clone();
+            recent.truncate(limit);
+            return recent;
+        }
+        live
     }
 
     /// Get stats.

@@ -262,7 +262,7 @@
    only: a transform here would trap the page's fixed overlays (dialogs,
    the header) inside the animating wrapper. */
 .route-enter {
-  animation: route-enter 600ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  animation: route-enter 200ms cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 @keyframes route-enter {
   from {

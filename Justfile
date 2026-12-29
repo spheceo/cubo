@@ -64,3 +64,8 @@ soak:
 # Cubo Player.app (macOS, Apple Silicon) in target/player
 player-app:
     scripts/player-app.sh
+
+# How long Play takes against a slow, uneven local swarm: cold, reopened,
+# and after a Core restart (see startup_bench.rs for the knobs).
+bench-startup:
+    cargo test -p cubo-engine --release startup_bench -- --ignored --nocapture

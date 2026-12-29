@@ -36,7 +36,7 @@ pub fn disk_is_critical(free_bytes: Option<u64>) -> bool {
 /// viewer is coming back to.
 pub const IN_PROGRESS_RECENT_MS: u64 = 30 * 24 * 60 * 60 * 1000;
 /// Past this share the title is as good as finished.
-const IN_PROGRESS_DONE: f64 = 0.95;
+pub const IN_PROGRESS_DONE: f64 = 0.95;
 
 /// Media keys the viewer is part-way through (started, not finished, not
 /// abandoned). Eviction spares their files until last: on 2026-10-21 a

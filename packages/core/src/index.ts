@@ -161,6 +161,9 @@ export interface CuboClientConfig {
   /** Metadata source: 'tmdb' (default; needs TMDB_API_KEY server-side) or
    *  'cinemeta' (keyless Stremio catalog service). */
   metadataProvider?: 'tmdb' | 'cinemeta';
+  /** Core answered this path from its cache with something past its fresh
+   *  time, and is fetching the next answer now. */
+  onStale?: (path: string) => void;
 }
 
 export interface CuboClient {
@@ -785,8 +788,9 @@ function interleave<T>(left: T[], right: T[]): T[] {
   return merged;
 }
 
-async function getJson<T>(url: string): Promise<T> {
+async function getJson<T>(url: string, onStale?: () => void): Promise<T> {
   const res = await fetch(url);
+  if (res.headers.get('x-cubo-stale')) onStale?.();
   if (!res.ok) {
     let detail = '';
     try {
@@ -803,7 +807,8 @@ async function getJson<T>(url: string): Promise<T> {
 export function createClient(config?: CuboClientConfig): CuboClient {
   const baseUrl = (config?.baseUrl ?? '').replace(/\/$/, '');
 
-  const request = <T>(path: string) => getJson<T>(`${baseUrl}${path}`);
+  const request = <T>(path: string) =>
+    getJson<T>(`${baseUrl}${path}`, () => config?.onStale?.(path));
 
   // --- TMDB over the deployed proxy. Requires a server-side key; kept as the
   // rollback path while Cinemeta is under evaluation. ---

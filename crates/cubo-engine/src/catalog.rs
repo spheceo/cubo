@@ -1,13 +1,17 @@
 //! Allowlisted catalog and subtitle proxies. TMDB goes through Cubo's
 //! Cloudflare Worker (the key never lives in this binary). Torrentio and
-//! OpenSubtitles have no secret and are called directly.
+//! OpenSubtitles have no secret and are called directly. JSON answers are
+//! kept on disk (`catalog_cache`).
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::http::header::CONTENT_TYPE;
-use axum::http::{HeaderValue, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use reqwest::Client;
+
+use crate::catalog_cache::{CatalogCache, Lookup, Policy};
 
 /// Default catalog Worker. Override with `CUBO_CATALOG_URL`. Bring-your-own
 /// TMDB key with `TMDB_API_KEY` (skips the Worker).
@@ -17,24 +21,63 @@ const TMDB_BASE: &str = "https://api.themoviedb.org/3";
 const TORRENTIO_BASE: &str = "https://torrentio.strem.fun";
 const SUBTITLES_BASE: &str = "https://opensubtitles-v3.strem.io";
 
-pub async fn proxy(client: &Client, request: axum::extract::Request) -> Response {
+const HOUR: Duration = Duration::from_secs(3600);
+const DAY: Duration = Duration::from_secs(24 * 3600);
+
+pub async fn proxy(client: &Client, cache: &Arc<CatalogCache>, request: axum::extract::Request) -> Response {
+    let headers = request.headers();
     let uri = request.uri();
     let path = uri.path();
     let query = uri.query().unwrap_or("");
 
     if let Some(rest) = path.strip_prefix("/api/tmdb") {
-        return tmdb(client, rest.trim_start_matches('/'), query).await;
+        let rest = rest.trim_start_matches('/');
+        if stays_warm(rest) {
+            cache.remember(&format!("{rest}?{query}"), &tmdb_key(rest, query));
+        }
+        return tmdb(client, cache, headers, rest.trim_start_matches('/'), query).await;
     }
     if let Some(rest) = path.strip_prefix("/api/torrentio") {
-        return torrentio(client, rest.trim_start_matches('/'), query).await;
+        return torrentio(client, cache, headers, rest.trim_start_matches('/'), query).await;
     }
     if let Some(rest) = path.strip_prefix("/api/subtitles") {
-        return subtitles(client, rest.trim_start_matches('/'), query).await;
+        return subtitles(client, cache, headers, rest.trim_start_matches('/'), query).await;
     }
     if path == "/api/subtitle-file" {
         return subtitle_file(client, query).await;
     }
     (StatusCode::NOT_FOUND, "Unknown API route").into_response()
+}
+
+/// Asks again, a few times a day, for what viewers looked at lately.
+pub async fn keep_warm(client: Client, cache: Arc<CatalogCache>) {
+    let nobody = HeaderMap::new();
+    tokio::time::sleep(Duration::from_secs(15)).await;
+    loop {
+        for question in cache.due() {
+            let (path, query) = question.split_once('?').unwrap_or((&question, ""));
+            tmdb(&client, &cache, &nobody, path, query).await;
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        tokio::time::sleep(Duration::from_secs(300)).await;
+    }
+}
+
+/// What Home and title pages open with.
+fn stays_warm(path: &str) -> bool {
+    tmdb_allowed(path) && (path.starts_with("trending/") || is_title(path))
+}
+
+fn is_title(path: &str) -> bool {
+    path.split_once('/')
+        .is_some_and(|(kind, id)| matches!(kind, "movie" | "tv") && is_digits(id))
+}
+
+/// Names the answer to a TMDB question. The API key must stay out of it.
+fn tmdb_key(path: &str, query: &str) -> String {
+    let own_key = std::env::var("TMDB_API_KEY").is_ok_and(|key| !key.trim().is_empty());
+    let source = if own_key { TMDB_BASE.to_owned() } else { catalog_base() };
+    format!("{source}/{path}?{query}")
 }
 
 pub fn catalog_base() -> String {
@@ -46,10 +89,23 @@ pub fn catalog_base() -> String {
         .to_string()
 }
 
-async fn tmdb(client: &Client, path: &str, query: &str) -> Response {
+async fn tmdb(
+    client: &Client,
+    cache: &Arc<CatalogCache>,
+    request: &HeaderMap,
+    path: &str,
+    query: &str,
+) -> Response {
     if !tmdb_allowed(path) {
         return json_error(StatusCode::NOT_FOUND, "Unknown catalog endpoint");
     }
+    let lookup = |url: String| Lookup {
+        key: tmdb_key(path, query),
+        url,
+        timeout: Duration::from_secs(10),
+        policy: tmdb_policy(path),
+        request,
+    };
     if let Ok(key) = std::env::var("TMDB_API_KEY") {
         if !key.trim().is_empty() {
             let mut params = query_params(query);
@@ -62,18 +118,25 @@ async fn tmdb(client: &Client, path: &str, query: &str) -> Response {
                 .collect::<Vec<_>>()
                 .join("&");
             let url = format!("{TMDB_BASE}/{path}?{encoded}");
-            return forward_json(client, &url, Duration::from_secs(10), 3600).await;
+            return cache.json(client, lookup(url)).await;
         }
     }
+    let base = catalog_base();
     let url = if query.is_empty() {
-        format!("{}/{path}", catalog_base())
+        format!("{base}/{path}")
     } else {
-        format!("{}/{path}?{query}", catalog_base())
+        format!("{base}/{path}?{query}")
     };
-    forward_json(client, &url, Duration::from_secs(10), 3600).await
+    cache.json(client, lookup(url)).await
 }
 
-async fn torrentio(client: &Client, path: &str, query: &str) -> Response {
+async fn torrentio(
+    client: &Client,
+    cache: &Arc<CatalogCache>,
+    request: &HeaderMap,
+    path: &str,
+    query: &str,
+) -> Response {
     if !torrentio_allowed(path) {
         return json_error(StatusCode::NOT_FOUND, "Unknown stream endpoint");
     }
@@ -82,15 +145,43 @@ async fn torrentio(client: &Client, path: &str, query: &str) -> Response {
     } else {
         format!("{TORRENTIO_BASE}/{path}?{query}")
     };
-    forward_json(client, &url, Duration::from_secs(20), 300).await
+    let lookup = Lookup {
+        key: url.clone(),
+        url,
+        timeout: Duration::from_secs(20),
+        policy: Policy {
+            fresh: Duration::from_secs(300),
+            stale: 2 * HOUR,
+            keep: true,
+        },
+        request,
+    };
+    cache.json(client, lookup).await
 }
 
-async fn subtitles(client: &Client, path: &str, query: &str) -> Response {
+async fn subtitles(
+    client: &Client,
+    cache: &Arc<CatalogCache>,
+    request: &HeaderMap,
+    path: &str,
+    query: &str,
+) -> Response {
     if !subtitles_allowed(path) {
         return json_error(StatusCode::NOT_FOUND, "Unknown subtitle endpoint");
     }
     let url = build_opensubtitles_url(path, query);
-    forward_json(client, &url, Duration::from_secs(20), 21_600).await
+    let lookup = Lookup {
+        key: url.clone(),
+        url,
+        timeout: Duration::from_secs(20),
+        policy: Policy {
+            fresh: 6 * HOUR,
+            stale: 7 * DAY,
+            keep: true,
+        },
+        request,
+    };
+    cache.json(client, lookup).await
 }
 
 async fn subtitle_file(client: &Client, query: &str) -> Response {
@@ -138,39 +229,22 @@ async fn subtitle_file(client: &Client, query: &str) -> Response {
     }
 }
 
-async fn forward_json(client: &Client, url: &str, timeout: Duration, cache_seconds: u32) -> Response {
-    match client.get(url).timeout(timeout).send().await {
-        Ok(upstream) => {
-            let status =
-                StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
-            match upstream.bytes().await {
-                Ok(body) => {
-                    let cache = json_cache_policy(status, cache_seconds);
-                    (
-                        status,
-                        [
-                            (
-                                CONTENT_TYPE,
-                                HeaderValue::from_static("application/json; charset=utf-8"),
-                            ),
-                            (
-                                axum::http::header::CACHE_CONTROL,
-                                HeaderValue::from_str(&cache)
-                                    .unwrap_or(HeaderValue::from_static("public")),
-                            ),
-                        ],
-                        body,
-                    )
-                        .into_response()
-                }
-                Err(_) => json_error(StatusCode::BAD_GATEWAY, "Upstream error"),
-            }
-        }
-        Err(_) => json_error(StatusCode::BAD_GATEWAY, "Upstream error"),
+/// What a movie is rarely changes. A show gets new episodes, and Continue
+/// Watching goes by them. Search terms are not written down.
+fn tmdb_policy(path: &str) -> Policy {
+    let stale = match path.split('/').next() {
+        Some("tv") if path.split('/').nth(1).is_some_and(is_digits) => DAY,
+        Some("movie") if path.split('/').nth(1).is_some_and(is_digits) => 30 * DAY,
+        _ => 3 * DAY,
+    };
+    Policy {
+        fresh: HOUR,
+        stale,
+        keep: !path.starts_with("search/"),
     }
 }
 
-fn json_error(status: StatusCode, message: &str) -> Response {
+pub fn json_error(status: StatusCode, message: &str) -> Response {
     (
         status,
         [(
@@ -224,17 +298,6 @@ fn build_opensubtitles_url(path: &str, query: &str) -> String {
         }
     }
     format!("{SUBTITLES_BASE}/{path}")
-}
-
-fn json_cache_policy(status: StatusCode, cache_seconds: u32) -> String {
-    if status.is_success() {
-        format!(
-            "public, s-maxage={cache_seconds}, stale-while-revalidate={}",
-            cache_seconds.saturating_mul(2)
-        )
-    } else {
-        "no-store".into()
-    }
 }
 
 pub fn tmdb_allowed(path: &str) -> bool {
@@ -515,11 +578,32 @@ mod tests {
     }
 
     #[test]
-    fn upstream_failures_are_not_cached() {
-        for status in [429, 500, 502, 503] {
-            assert_eq!(super::json_cache_policy(super::StatusCode::from_u16(status).unwrap(), 3600), "no-store");
+    fn answers_age_by_what_they_are_and_searches_are_not_kept() {
+        for (path, days) in [
+            ("trending/movie/week", 3),
+            ("movie/popular", 3),
+            ("tv/on_the_air", 3),
+            ("discover/tv", 3),
+            ("movie/550", 30),
+            ("movie/550/similar", 30),
+            ("tv/1396", 1),
+            ("tv/1396/season/2", 1),
+        ] {
+            assert_eq!(super::tmdb_policy(path).stale, days * super::DAY, "{path}");
         }
-        assert!(super::json_cache_policy(super::StatusCode::OK, 3600).contains("s-maxage=3600"));
+        assert!(super::tmdb_policy("movie/550").keep);
+        assert!(!super::tmdb_policy("search/multi").keep);
+        for (path, warm) in [
+            ("trending/tv/week", true),
+            ("movie/550", true),
+            ("tv/1396", true),
+            ("tv/1396/season/2", false),
+            ("movie/popular", false),
+            ("search/tv", false),
+            ("movie/550/credits", false),
+        ] {
+            assert_eq!(super::stays_warm(path), warm, "{path}");
+        }
     }
 
     #[test]

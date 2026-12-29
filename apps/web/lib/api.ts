@@ -7,4 +7,14 @@ export function apiUrl(path: string): string {
   return `${API_BASE}${path}`;
 }
 
-export const catalog = createClient({ baseUrl: API_BASE });
+let staleListener: ((path: string) => void) | null = null;
+
+/** Called when Core served an old catalog answer while fetching a new one. */
+export function onStaleAnswer(listener: (path: string) => void): void {
+  staleListener = listener;
+}
+
+export const catalog = createClient({
+  baseUrl: API_BASE,
+  onStale: (path) => staleListener?.(path),
+});

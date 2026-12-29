@@ -3,6 +3,8 @@
  * Core POST never landed (beforeunload cannot wait on fetch). Core still
  * gets periodic writes; this file is the fast, sync source of truth.
  */
+import type { LibraryItem } from '@cubo/core';
+
 const STORAGE_KEY = 'cubo.playhead';
 let lastObservation = 0;
 let deviceId: string | undefined;
@@ -32,6 +34,22 @@ export type StoredPlayhead = {
   updatedAt: number;
   infoHash?: string;
 };
+
+/** Where Core's library says a title was left. */
+export function playheadOf(
+  item: Pick<
+    LibraryItem,
+    'positionSeconds' | 'durationSeconds' | 'progressDeviceId' | 'progressUpdatedAt' | 'lastWatchedAt'
+  >,
+): StoredPlayhead {
+  return {
+    positionSeconds: item.positionSeconds,
+    durationSeconds: item.durationSeconds,
+    updatedAt: item.progressDeviceId === playheadDeviceId()
+      ? item.progressUpdatedAt ?? item.lastWatchedAt
+      : item.lastWatchedAt,
+  };
+}
 
 export function playableResume(
   positionSeconds: number,

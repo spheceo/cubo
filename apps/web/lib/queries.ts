@@ -1,6 +1,9 @@
 import type { DiscoverQuery, MediaType, SubtitleReleaseHint } from '@cubo/core';
 import { QueryClient, queryOptions } from '@tanstack/react-query';
-import { catalog } from './api';
+import { catalog, onStaleAnswer } from './api';
+import { STALE_REFETCH_MS, staleQueryKey } from './stale-answers';
+
+const TITLE_HREF_RE = /^\/(movie|tv)\/(\d+)(?:\/)?$/;
 
 /** Shared client: TMDB data barely changes minute to minute, so revisits and
  *  back-navigation render instantly from cache instead of refetching. */
@@ -13,6 +16,17 @@ export const queryClient = new QueryClient({
       refetchOnWindowFocus: false,
     },
   },
+});
+
+onStaleAnswer((path) => {
+  const queryKey = staleQueryKey(path);
+  if (!queryKey) return;
+  globalThis.setTimeout(() => {
+    // Update a title page in place. Elsewhere (Home's hero, the player) the
+    // new answer waits for the next visit instead of changing under the viewer.
+    const inPlace = TITLE_HREF_RE.test(window.location.pathname);
+    void queryClient.invalidateQueries({ queryKey, refetchType: inPlace ? 'active' : 'none' });
+  }, STALE_REFETCH_MS);
 });
 
 export const tmdbQueries = {
@@ -94,8 +108,6 @@ export const streamQueries = {
       staleTime: 30 * 60 * 1000,
     }),
 };
-
-const TITLE_HREF_RE = /^\/(movie|tv)\/(\d+)(?:\/)?$/;
 
 /** Warms the details cache for a `/movie/:id` or `/tv/:id` href so the title
  *  page renders instantly after the click. Safe no-op for other hrefs. */

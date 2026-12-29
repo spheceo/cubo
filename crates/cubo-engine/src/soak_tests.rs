@@ -603,8 +603,8 @@ async fn playback_soak() {
     let movie_torrent = seed(&seeder, &single_movie, "Movie.2026.mp4", upload_kbps).await;
     let peer = seeder.listen_addr().unwrap();
 
-    // Budget smaller than two episodes: closed episodes must be evicted
-    // while the live one is never touched.
+    // Budget smaller than two episodes: closed episodes must make room (cut
+    // to their opening, or deleted) while the live one is never touched.
     let episode_bytes = std::fs::metadata(&pack_ep1).unwrap().len();
     let core = spawn_test_core(&root.join("core"), episode_bytes * 3 / 2).await;
     let client = Client::new(&core);
@@ -657,6 +657,17 @@ async fn playback_soak() {
             resume: 60.0,
             seeks: vec![(0.40, Seek::By(90.0)), (0.70, Seek::By(-150.0))],
         },
+        // The first episode again: by now only its opening is on disk.
+        Episode {
+            label: "S01E01-again",
+            magnet: pack_torrent.magnet.clone(),
+            media_key: "tv:1:1:1".into(),
+            file_index: None,
+            expected_file: "Show.S01E01.mkv",
+            source: pack_ep1.clone(),
+            resume: 0.0,
+            seeks: vec![(0.15, Seek::To(0.80))],
+        },
     ];
 
     let mut reports = Vec::new();
@@ -675,8 +686,15 @@ async fn playback_soak() {
         }
         if position == 2 {
             // While E03 played, the closed pack pushed the cache over budget
-            // and must have been evicted — the live file never is.
-            let (_, cache) = client.json(reqwest::Method::GET, "/v1/cache", None).await;
+            // and must have made room, by shrinking or by going altogether.
+            // The live file never does: E03 just played to its end.
+            let pack_hash = pack_hash.as_deref().unwrap();
+            let mut cache = Value::Null;
+            wait_until("the cache fits its budget again", async || {
+                cache = client.json(reqwest::Method::GET, "/v1/cache", None).await.1;
+                cache["usedBytes"].as_u64().unwrap() <= cache["maxBytes"].as_u64().unwrap()
+            })
+            .await;
             let cached: Vec<&str> = cache["entries"]
                 .as_array()
                 .unwrap()
@@ -684,10 +702,11 @@ async fn playback_soak() {
                 .filter_map(|entry| entry["infoHash"].as_str())
                 .collect();
             eprintln!("cache after E03: {} used of {} budget, entries {cached:?}", cache["usedBytes"], cache["maxBytes"]);
-            assert!(
-                !cached.contains(&pack_hash.as_deref().unwrap()),
-                "closed season pack was not evicted under cache pressure"
-            );
+            let live = std::fs::metadata(&single_ep3).unwrap().len();
+            assert!(cache["usedBytes"].as_u64().unwrap() >= live, "the live episode lost pieces");
+            if !cfg!(any(target_os = "linux", target_os = "macos")) {
+                assert!(!cached.contains(&pack_hash), "closed season pack was not evicted under cache pressure");
+            }
         }
     }
 
@@ -887,6 +906,82 @@ async fn reopening_a_downloaded_source_needs_no_swarm() {
         open_session(&restarted_client, json!({ "magnet": torrent.magnet, "hevc": false })).await;
     assert!(after_restart < Duration::from_secs(10), "restart reopen took {after_restart:?}");
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A closed title that has to give up space keeps its opening and its index:
+/// it starts again without the swarm, from the very same bytes, and what was
+/// dropped comes back when it is needed.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_trimmed_title_starts_from_disk_and_fills_in_again() {
+    use std::os::unix::fs::MetadataExt;
+    if ffmpeg().is_none() {
+        eprintln!("skipping: needs ffmpeg on PATH");
+        return;
+    }
+    const MIB: u64 = 1024 * 1024;
+    let root = std::env::temp_dir().join(format!("cubo-trimmed-{}", uuid::Uuid::new_v4()));
+    let seed_root = root.join("seed");
+    std::fs::create_dir_all(&seed_root).unwrap();
+    let movie = seed_root.join("Movie.2026.mkv");
+    std::fs::copy(fixture_long_mkv(FixtureSpec::default(), 1200).expect("fixture"), &movie).unwrap();
+    let size = std::fs::metadata(&movie).unwrap().len();
+    assert!(size > 60 * MIB, "{size}");
+    let seeder = loopback_seeder(&seed_root).await;
+    let torrent = seed(&seeder, &movie, "Movie.2026.mkv", 200_000).await;
+    let peer = seeder.listen_addr().unwrap();
+    let core_root = root.join("core");
+    // Over budget from the start: the title shrinks as soon as it is closed.
+    let core = spawn_test_core(&core_root, 30 * MIB).await;
+    let client = Client::new(&core);
+    let request = json!({ "magnet": torrent.magnet, "peers": [peer], "hevc": false, "mediaKey": "movie:1" });
+    let segment = |id: &str, file: &str| {
+        let request = client.http.get(client.media_url(id, file)).send();
+        async move { request.await.unwrap().error_for_status().unwrap().bytes().await.unwrap() }
+    };
+
+    let (first, _) = open_session(&client, request.clone()).await;
+    let id = first["id"].as_str().unwrap().to_string();
+    let opening = segment(&id, "hls/0.m4s").await;
+    let middle = segment(&id, "hls/90.m4s").await;
+    wait_until("the download", async || {
+        let (_, status) = client.json(reqwest::Method::GET, &format!("/v1/sessions/{id}"), None).await;
+        status["torrent"]["finished"].as_bool() == Some(true)
+    })
+    .await;
+    client.json(reqwest::Method::DELETE, &format!("/v1/sessions/{id}"), None).await;
+
+    let copy = core_root.join("downloads").join("Movie.2026.mkv");
+    let taken = || std::fs::metadata(&copy).map_or(0, |meta| meta.blocks() * 512);
+    wait_until("the trim", async || taken() < 30 * MIB).await;
+    assert!(taken() > 12 * MIB, "kept only {}", taken());
+    assert_eq!(std::fs::metadata(&copy).unwrap().len(), size);
+
+    // Nobody to download from: this can only come from disk.
+    seeder.pause(&seeder.get(0.into()).unwrap()).await.unwrap();
+    let offline = json!({ "magnet": torrent.magnet, "hevc": false, "mediaKey": "movie:1" });
+    let (again, reopened) = open_session(&client, offline).await;
+    assert!(reopened < Duration::from_secs(5), "reopening took {reopened:?}");
+    let id = again["id"].as_str().unwrap().to_string();
+    let from_disk = tokio::time::timeout(Duration::from_secs(10), segment(&id, "hls/0.m4s")).await;
+    assert!(from_disk.expect("the opening is on disk") == opening, "the opening changed");
+    assert_ne!(again["torrent"]["finished"].as_bool(), Some(true));
+    client.json(reqwest::Method::DELETE, &format!("/v1/sessions/{id}"), None).await;
+
+    seeder.unpause(&seeder.get(0.into()).unwrap()).await.unwrap();
+    let (online, _) = open_session(&client, request).await;
+    let id = online["id"].as_str().unwrap().to_string();
+    let refetched = tokio::time::timeout(Duration::from_secs(30), segment(&id, "hls/90.m4s")).await;
+    assert!(refetched.expect("the middle comes back") == middle, "the middle changed");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+async fn wait_until(what: &str, mut done: impl AsyncFnMut() -> bool) {
+    let started = Instant::now();
+    while !done().await {
+        assert!(started.elapsed() < Duration::from_secs(60), "{what} never happened");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
 }
 
 /// A prefetch warms probe and metadata, then parks the torrent; the session

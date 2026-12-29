@@ -1,5 +1,6 @@
 use std::env;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 fn main() {
@@ -13,12 +14,12 @@ fn main() {
     if dist.join("index.html").is_file() {
         copy_dir(&dist, &out);
     } else {
-        fs::write(
-            out.join("index.html"),
-            "<!doctype html><meta charset=utf-8><title>cubo</title>\
-             <p>Build the web app first: <code>bun --filter @cubo/web build</code></p>",
-        )
-        .expect("write stub index");
+        // Embedded like the real page, so it is served (and tested) the same.
+        embed_text(
+            b"<!doctype html><meta charset=utf-8><title>cubo</title>\
+              <p>Build the web app first: <code>bun --filter @cubo/web build</code></p>",
+            &out.join("index.html"),
+        );
     }
 }
 
@@ -30,7 +31,33 @@ fn copy_dir(src: &Path, dest: &Path) {
             fs::create_dir_all(&to).expect("create dest dir");
             copy_dir(&entry.path(), &to);
         } else {
-            fs::copy(entry.path(), to).expect("copy web file");
+            embed(&entry.path(), &to);
         }
     }
+}
+
+fn embed(src: &Path, dest: &Path) {
+    let text = src
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            matches!(extension, "js" | "mjs" | "css" | "html" | "svg" | "json" | "webmanifest" | "map" | "txt")
+        });
+    if !text {
+        fs::copy(src, dest).expect("copy web file");
+        return;
+    }
+    embed_text(&fs::read(src).expect("read web file"), dest);
+}
+
+/// Text is embedded gzipped (`name.gz` instead of `name`): a third of the
+/// size in the binary, and sent as it is to every browser.
+fn embed_text(text: &[u8], dest: &Path) {
+    let mut name = dest.file_name().expect("file name").to_owned();
+    name.push(".gz");
+    let file = fs::File::create(dest.with_file_name(name)).expect("create web file");
+    let mut gzip = flate2::write::GzEncoder::new(file, flate2::Compression::best());
+    gzip.write_all(text)
+        .and_then(|()| gzip.finish().map(drop))
+        .expect("compress web file");
 }

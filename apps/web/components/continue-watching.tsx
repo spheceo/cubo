@@ -122,7 +122,7 @@ export function ContinueWatching({
     let cancelled = false;
     const targets = playable;
     void (async () => {
-      for (const { item, season, episode } of targets) {
+      for (const { item, season, episode, kind } of targets) {
         if (cancelled) return;
         const details = await queryClient
           .fetchQuery(tmdbQueries.details(item.mediaType, item.mediaId))
@@ -136,6 +136,7 @@ export function ContinueWatching({
           originalLanguage: details.originalLanguage,
           season,
           episode,
+          watched: kind === 'resume' ? item : null,
         });
       }
     })();

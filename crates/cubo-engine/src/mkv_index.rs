@@ -54,7 +54,7 @@ pub trait ByteSource {
     fn read_at(&self, offset: u64, length: u64) -> impl Future<Output = Result<Vec<u8>, String>> + Send;
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct MkvIndex {
     pub duration_seconds: Option<f64>,
     pub video_codec_id: Option<String>,
