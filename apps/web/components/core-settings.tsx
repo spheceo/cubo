@@ -7,6 +7,7 @@ import {
   IoTrash,
 } from 'react-icons/io5';
 import { useCacheStatus } from '@/lib/use-cache-status';
+import { formatBytes, GIGABYTE } from '@/lib/format';
 import { ConfirmDialog } from '@/components/confirm-dialog';
 import { Dropdown } from '@/components/dropdown';
 import { FolderPicker } from '@/components/folder-picker';
@@ -28,7 +29,6 @@ import {
   type SystemStats,
 } from '@/lib/local-engine';
 
-const GIGABYTE = 1024 ** 3;
 const CACHE_OPTIONS = [1, 2, 5, 10, 25, 50, 100, 250];
 const RECOMMENDED_CACHE_GB = 1;
 
@@ -128,10 +128,10 @@ export function CoreSettings({
         role="dialog"
         aria-modal="true"
         aria-labelledby="core-settings-title"
-        className="max-h-[88dvh] w-full max-w-3xl overflow-hidden rounded-2xl bg-panel shadow-2xl"
+        className="flex max-h-[88dvh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl bg-panel shadow-2xl"
         onClick={(event) => event.stopPropagation()}
       >
-        <header className="sticky top-0 z-10 bg-panel">
+        <header className="shrink-0 bg-panel">
           <div className="flex items-center justify-between px-6 pt-5">
             <h2 id="core-settings-title" className="text-xl font-semibold">
               Core
@@ -149,19 +149,20 @@ export function CoreSettings({
               below by overlapping its divider line. */}
           <nav
             aria-label="Core sections"
-            className="mt-4 flex items-end gap-1 border-b border-line px-5"
+            className="mt-4 flex items-end gap-1 overflow-x-auto border-b border-line px-2 sm:overflow-visible sm:px-5"
           >
             {CORE_TABS.map((entry) => {
               const active = entry.id === activeTab;
               return (
                 <button
                   key={entry.id}
+                  id={`core-tab-${entry.id}`}
                   role="tab"
                   type="button"
                   aria-selected={active}
                   aria-controls={`core-panel-${entry.id}`}
                   onClick={() => setActiveTab(entry.id)}
-                  className={`-mb-px flex cursor-pointer items-center gap-2 rounded-t-xl border-x border-t px-5 py-2.5 text-sm font-semibold transition-colors ${
+                  className={`-mb-px flex shrink-0 cursor-pointer items-center gap-2 rounded-t-xl border-x border-t px-2 py-2.5 text-xs font-semibold transition-colors max-sm:[&>svg]:hidden sm:px-5 sm:text-sm ${
                     active
                       ? 'border-line bg-panel text-white'
                       : 'border-transparent text-white/45 hover:bg-white/5 hover:text-white'
@@ -182,10 +183,11 @@ export function CoreSettings({
         </header>
 
         <div
+          key={activeTab}
           id={`core-panel-${activeTab}`}
           role="tabpanel"
           aria-labelledby={`core-tab-${activeTab}`}
-          className="p-6"
+          className="min-h-0 overflow-y-auto overscroll-contain p-4 sm:p-6"
         >
           {activeTab === 'connection' ? (
             pairingEndpoint && !connection ? (
@@ -470,10 +472,11 @@ function ConnectionPane({
 
 /** Everything stored on the Core machine: cache budget, folder and contents. */
 function StorageSection({ connection }: { connection: LocalEngineConnection }) {
-  const { data: cache, isPending, refetch } = useCacheStatus(connection);
+  const { data: cache, isPending, isError, refetch } = useCacheStatus(connection);
   const loaded = !isPending;
   const [storageError, setStorageError] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
+  const [pending, setPending] = useState<'clear' | 'change' | null>(null);
+  const busy = pending !== null;
   const [confirmingClear, setConfirmingClear] = useState(false);
   const [confirmingDirectory, setConfirmingDirectory] = useState(false);
   const [confirmingResetDirectory, setConfirmingResetDirectory] = useState(false);
@@ -481,108 +484,81 @@ function StorageSection({ connection }: { connection: LocalEngineConnection }) {
   const [directoryDraft, setDirectoryDraft] = useState('');
   const [directoryError, setDirectoryError] = useState<string | null>(null);
 
-  const loadCache = useCallback(async () => {
-    const result = await refetch({ cancelRefetch: true });
-    if (result.error) setStorageError('Could not refresh storage usage. Please try again.');
-  }, [refetch]);
+  const empty = cache?.itemCount === 0 && cache.usedBytes === 0;
+  const cacheSummary = cache
+    ? `${cache.itemCount} cached ${cache.itemCount === 1 ? 'title' : 'titles'}`
+    : 'Usage unavailable';
 
   useEffect(() => {
     if (cache?.directory) setDirectoryDraft(cache.directory);
   }, [cache?.directory]);
 
-  async function changeLimit(gigabytes: number) {
-    setBusy(true);
+  async function updateStorage(action: () => Promise<void>, operation: 'change' | 'clear' = 'change') {
+    setPending(operation);
     setStorageError(null);
     try {
-      await updateCacheLimit(connection, gigabytes * GIGABYTE);
-      await loadCache();
+      await action();
     } catch (error) {
       setStorageError(error instanceof Error ? error.message : 'Could not update storage. Please try again.');
-      await loadCache();
     } finally {
-      setBusy(false);
-    }
-  }
-
-  async function removeCache(id: string | number) {
-    setBusy(true);
-    setStorageError(null);
-    try {
-      await deleteCacheItem(connection, id);
-      await loadCache();
-    } catch (error) {
-      setStorageError(error instanceof Error ? error.message : 'Could not update storage. Please try again.');
-      await loadCache();
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function removeAllCache() {
-    setBusy(true);
-    setStorageError(null);
-    try {
-      await clearCache(connection);
-      await loadCache();
-    } catch (error) {
-      setStorageError(error instanceof Error ? error.message : 'Could not update storage. Please try again.');
-      await loadCache();
-    } finally {
-      setBusy(false);
+      // A partial failure can still change how much space is used.
+      await refetch({ cancelRefetch: true });
+      setPending(null);
     }
   }
 
   async function changeDirectory() {
     const next = directoryDraft.trim();
     if (!next || next === cache?.directory) return;
-    setBusy(true);
+    setPending('change');
+    setStorageError(null);
     setDirectoryError(null);
     try {
       await updateCacheDirectory(connection, next);
-      await loadCache();
+      await refetch();
     } catch (caught) {
       setDirectoryError(
         caught instanceof Error ? caught.message : 'Could not change the cache folder',
       );
     } finally {
-      setBusy(false);
+      setPending(null);
     }
   }
 
   async function resetDirectory() {
-    setBusy(true);
+    setPending('change');
+    setStorageError(null);
     setDirectoryError(null);
     try {
       await resetCacheDirectory(connection);
-      await loadCache();
+      await refetch();
     } catch (caught) {
       setDirectoryError(
         caught instanceof Error ? caught.message : 'Could not reset the cache folder',
       );
     } finally {
-      setBusy(false);
+      setPending(null);
     }
   }
 
   return (
     <div className="space-y-6">
       <p className="leading-7 text-white/60">
-        Cubo keeps temporary video files within this limit and makes room as you
-        watch. Recent footage stays available for rewinding; older footage is
-        downloaded again when needed. Clearing the cache stops current playback.
+        Cubo removes older downloads to make room as you watch. We recommend {RECOMMENDED_CACHE_GB} GB.
+        Your chosen limit stays the same when you update Cubo or clear the cache.
       </p>
 
-      <div className="space-y-5 rounded-2xl bg-[#25252570] p-5 backdrop-blur" aria-busy={!loaded}>
-        <div className="flex items-end justify-between gap-4">
-          <div className="min-w-24">
-            <p className="text-sm text-faint">Used</p>
+      <div className="space-y-5 rounded-2xl bg-[#25252570] p-4 backdrop-blur sm:p-5" aria-busy={!loaded || busy}>
+        <div className="flex flex-wrap items-end justify-between gap-4">
+          <div>
+            <p className="text-sm text-faint">Used now</p>
             {loaded ? (
               <p className="mt-1 text-3xl font-semibold">{cache ? formatBytes(cache.usedBytes) : '—'}</p>
             ) : (
               <SkeletonLine className="mt-2 h-8 w-28" />
             )}
           </div>
-          <div className="text-right text-sm text-faint">
+          <div className="ml-auto text-right text-sm text-faint">
             Storage limit
             <Dropdown
               value={cache ? Math.round(cache.maxBytes / GIGABYTE) : RECOMMENDED_CACHE_GB}
@@ -592,7 +568,9 @@ function StorageSection({ connection }: { connection: LocalEngineConnection }) {
                   option === RECOMMENDED_CACHE_GB ? `${option} GB (recommended)` : `${option} GB`,
               }))}
               disabled={busy || !cache}
-              onChange={(gigabytes) => void changeLimit(gigabytes)}
+              onChange={(gigabytes) =>
+                void updateStorage(() => updateCacheLimit(connection, gigabytes * GIGABYTE))
+              }
               ariaLabel="Cache storage limit"
               className="mt-2"
             />
@@ -654,16 +632,21 @@ function StorageSection({ connection }: { connection: LocalEngineConnection }) {
           )}
         </div>
 
-        <div className="flex items-center justify-between border-t border-line pt-5">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line pt-5">
           {loaded ? (
-            <p className="text-sm text-faint">{cache?.itemCount ?? 0} cached titles</p>
+            <p role="status" className="text-sm text-faint">
+              {pending === 'clear' ? 'Clearing cache…' : empty ? 'Cache is empty' : cacheSummary}
+            </p>
           ) : (
             <SkeletonLine className="h-4 w-24" />
           )}
           <div className="flex items-center gap-2">
             <button
               type="button"
-              onClick={() => void loadCache()}
+              onClick={() => {
+                setStorageError(null);
+                void refetch();
+              }}
               disabled={busy}
               aria-label="Refresh cache usage"
               className="flex h-10 w-10 cursor-pointer items-center justify-center rounded-full text-muted transition-colors hover:bg-control hover:text-white"
@@ -673,7 +656,7 @@ function StorageSection({ connection }: { connection: LocalEngineConnection }) {
             <button
               type="button"
               onClick={() => setConfirmingClear(true)}
-              disabled={busy || !cache || (cache.itemCount === 0 && cache.usedBytes === 0)}
+              disabled={busy || !cache || empty}
               className="inline-flex cursor-pointer items-center gap-2 rounded-full bg-control px-4 py-2 text-sm text-white transition-colors hover:bg-control-hover disabled:cursor-default disabled:opacity-35"
             >
               <IoTrash size={15} />
@@ -681,6 +664,12 @@ function StorageSection({ connection }: { connection: LocalEngineConnection }) {
             </button>
           </div>
         </div>
+
+        {storageError || isError ? (
+          <p role="alert" className="text-sm text-white/70">
+            {storageError ?? 'Could not refresh storage usage. Please try again.'}
+          </p>
+        ) : null}
 
         {loaded && cache?.entries.length ? (
           <ul className="m-0 max-h-44 list-none divide-y divide-line overflow-y-auto p-0">
@@ -691,7 +680,9 @@ function StorageSection({ connection }: { connection: LocalEngineConnection }) {
                 </p>
                 <button
                   type="button"
-                  onClick={() => void removeCache(entry.torrentId ?? entry.infoHash)}
+                  onClick={() =>
+                    void updateStorage(() => deleteCacheItem(connection, entry.torrentId ?? entry.infoHash))
+                  }
                   disabled={busy}
                   className="shrink-0 cursor-pointer text-sm text-faint transition-colors hover:text-white"
                 >
@@ -703,17 +694,15 @@ function StorageSection({ connection }: { connection: LocalEngineConnection }) {
         ) : null}
       </div>
 
-      {storageError ? <p role="alert" className="text-sm text-white/70">{storageError}</p> : null}
-
       {confirmingClear ? (
         <ConfirmDialog
           title="Clear the content cache?"
-          description="Current downloads and video conversion will stop, and all temporary video files will be removed. Any playing title will need to be reopened. Your watch history stays saved."
+          description="This stops playback and removes temporary videos from this Core. Your watch history and storage limit stay the same."
           confirmLabel="Clear cache"
           onCancel={() => setConfirmingClear(false)}
           onConfirm={() => {
             setConfirmingClear(false);
-            void removeAllCache();
+            void updateStorage(() => clearCache(connection), 'clear');
           }}
         />
       ) : null}
@@ -896,9 +885,4 @@ function formatUptime(seconds: number): string {
   if (days > 0) return `${days}d ${hours}h`;
   if (hours > 0) return `${hours}h`;
   return `${Math.floor(seconds / 60)}m`;
-}
-
-function formatBytes(bytes: number): string {
-  if (bytes >= GIGABYTE) return `${(bytes / GIGABYTE).toFixed(1)} GB`;
-  return `${Math.round(bytes / 1024 ** 2)} MB`;
 }

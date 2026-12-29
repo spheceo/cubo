@@ -46,6 +46,9 @@ lists recipes. `just dev` starts Cubo Core (`cargo run -p cubo-cli -- serve
   `build`)
 - `just check` and `just test` in the workspace root
 - Web unit tests: `bun test` in `apps/web`
+- `just test-cache-ui` builds the web app and checks the cache controls in
+  Chrome at desktop and phone sizes. Set `CHROME_BIN` to use a local Chromium
+  executable. The test intercepts all requests and runs without a live Core.
 - `just bench-startup` measures time to first media for MKV and MP4 on a
   simulated swarm. See `startup_bench.rs` for peer speeds, round trip, piece
   size, bitrate and resume position. Compare runs before and after changing

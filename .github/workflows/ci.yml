@@ -27,6 +27,8 @@ jobs:
         run: bun test
       - name: Build the web app and site
         run: bun run --filter '*' build
+      - name: Test cache controls in Chrome
+        run: node scripts/test-cache-ui.mjs
 
   core:
     runs-on: ubuntu-latest

@@ -5,12 +5,10 @@ import { ContinueWatching } from '@/components/continue-watching';
 import { Link } from '@/components/link';
 import { ReleaseSchedule } from '@/components/release-schedule';
 import { ServicesManager } from '@/components/services-manager';
-import { asMediaSummary } from '@/lib/format';
+import { asMediaSummary, formatBytes, GIGABYTE } from '@/lib/format';
 import { watchHistoryItems } from '@/lib/library';
 import { useCacheStatus } from '@/lib/use-cache-status';
 import { useCore } from './core-provider';
-
-const GIGABYTE = 1024 ** 3;
 
 /**
  * The viewer-facing side of the library: resume, saved and history. Machine
@@ -153,9 +151,4 @@ function formatWatchTime(seconds: number): string {
   const hours = seconds / 3600;
   if (hours < 1) return `${Math.round(seconds / 60)}m`;
   return `${hours.toFixed(hours >= 10 ? 0 : 1)}h`;
-}
-
-function formatBytes(bytes: number): string {
-  if (bytes >= GIGABYTE) return `${(bytes / GIGABYTE).toFixed(1)} GB`;
-  return `${Math.round(bytes / 1024 ** 2)} MB`;
 }

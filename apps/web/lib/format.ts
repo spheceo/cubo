@@ -1,5 +1,15 @@
 import type { MediaSummary } from '@cubo/core';
 
+export const GIGABYTE = 1024 ** 3;
+
+/** Keep small downloads distinguishable from a completely empty cache. */
+export function formatBytes(bytes: number): string {
+  if (bytes >= GIGABYTE) return `${(bytes / GIGABYTE).toFixed(1)} GB`;
+  if (bytes >= 1024 ** 2) return `${Math.round(bytes / 1024 ** 2)} MB`;
+  if (bytes >= 1024) return `${Math.round(bytes / 1024)} KB`;
+  return `${bytes} B`;
+}
+
 /** "2h 15m" style runtime label, or null when the runtime is unknown. */
 export function formatRuntime(minutes: number | null): string | null {
   if (!minutes) return null;

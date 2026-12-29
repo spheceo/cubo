@@ -33,6 +33,13 @@ existing saved settings. This is an eviction target. Active sessions,
 warm-ups and the next episode are protected, and each remux and the
 preview cache have separate limits. Concurrent streams can exceed it.
 
+In Core → Content cache, **Used now** reports allocated download space.
+**Storage limit** is a saved setting independent of current usage. Confirming
+**Clear cache** stops playback and removes temporary content while preserving
+the limit, watch history and saved titles. The panel refreshes after the
+request and reports an empty cache only when both the entry count and used
+bytes are zero. Lowering the limit takes effect on a maintenance pass.
+
 - For a file larger than 192 MiB, pieces wholly inside the area between
   the first 16 MiB and last 8 MiB can use a shared 192 MiB temporary file
   per torrent. Whole boundary pieces, smaller files and previously saved

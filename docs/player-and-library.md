@@ -117,6 +117,10 @@
   fade, which resumes once the menu closes.
 - Custom UI over native controls: use `ConfirmDialog` and `Dropdown` from
   `apps/web/components` instead of `window.confirm` / `<select>`.
+- Show the custom confirmation in the browser's top layer with
+  `showModal()`. A portal by itself can appear underneath Core settings.
+  Focus starts on Cancel. Escape dismisses just the confirmation. The
+  settings panel scrolls below its tabs on short screens.
 - No new color tokens without approval; reuse the theme in
   `packages/ui/src/theme.css`.
 - New screens speak the existing type and component language rather

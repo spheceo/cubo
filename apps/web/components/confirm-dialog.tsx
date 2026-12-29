@@ -1,12 +1,8 @@
-import { useEffect, useRef } from 'react';
+import { useId, useLayoutEffect, useRef } from 'react';
 import { createPortal } from 'react-dom';
 
-/** App-styled replacement for window.confirm: dark panel, backdrop blur,
- *  Escape/backdrop cancel, and focus starts on the safe action.
- *
- *  Rendered into document.body: callers sit inside animated rows whose
- *  transforms turn `position: fixed` into "fixed to the row", which let
- *  later rows paint over the dialog and scrolled it with the page. */
+/** Keep the custom panel in the browser's top layer. A portal alone can
+ *  still sit behind Core settings. Cancel is the first focusable control. */
 export function ConfirmDialog({
   title,
   description,
@@ -20,48 +16,44 @@ export function ConfirmDialog({
   onCancel: () => void;
   onConfirm: () => void;
 }) {
-  const cancelRef = useRef<HTMLButtonElement>(null);
+  const dialogRef = useRef<HTMLDialogElement>(null);
+  const descriptionId = useId();
 
-  useEffect(() => {
-    cancelRef.current?.focus();
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        event.stopPropagation();
-        onCancel();
-      }
-    };
-    window.addEventListener('keydown', onKeyDown, true);
-    return () => window.removeEventListener('keydown', onKeyDown, true);
-  }, [onCancel]);
-
-  // The page behind a modal stays put.
-  useEffect(() => {
+  useLayoutEffect(() => {
+    const dialog = dialogRef.current!;
     const root = document.documentElement;
     const previous = root.style.overflow;
     root.style.overflow = 'hidden';
+    dialog.showModal();
     return () => {
+      dialog.close();
       root.style.overflow = previous;
     };
   }, []);
 
   return createPortal(
-    <div
-      className="fixed inset-0 z-[60] flex items-center justify-center bg-black/70 px-6 backdrop-blur-sm"
-      onClick={onCancel}
-      role="presentation"
+    <dialog
+      ref={dialogRef}
+      role="alertdialog"
+      aria-modal="true"
+      aria-label={title}
+      aria-describedby={descriptionId}
+      className="m-auto max-h-[calc(100dvh-3rem)] w-[calc(100%-3rem)] max-w-sm overflow-y-auto rounded-2xl bg-panel p-0 text-white shadow-2xl backdrop:bg-black/70 backdrop:backdrop-blur-sm"
+      onCancel={onCancel}
+      onKeyDown={(event) => {
+        // Escape dismisses only this confirmation, leaving Core settings open.
+        if (event.key === 'Escape') event.stopPropagation();
+      }}
+      onClick={(event) => {
+        event.stopPropagation();
+        if (event.target === event.currentTarget) onCancel();
+      }}
     >
-      <div
-        role="alertdialog"
-        aria-modal="true"
-        aria-label={title}
-        className="w-full max-w-sm rounded-2xl bg-panel p-6 text-white shadow-2xl"
-        onClick={(event) => event.stopPropagation()}
-      >
+      <div className="p-6">
         <h3 className="text-xl font-semibold">{title}</h3>
-        <p className="mt-2 text-sm leading-6 text-white/60">{description}</p>
-        <div className="mt-6 flex justify-end gap-3">
+        <p id={descriptionId} className="mt-2 text-sm leading-6 text-white/60">{description}</p>
+        <div className="mt-6 flex flex-wrap justify-end gap-3">
           <button
-            ref={cancelRef}
             type="button"
             onClick={onCancel}
             className="cursor-pointer rounded-full bg-white/10 px-5 py-2 font-semibold transition-colors hover:bg-white/15"
@@ -77,7 +69,7 @@ export function ConfirmDialog({
           </button>
         </div>
       </div>
-    </div>,
+    </dialog>,
     document.body,
   );
 }
