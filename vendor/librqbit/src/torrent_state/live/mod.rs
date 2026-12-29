@@ -225,6 +225,15 @@ impl TorrentStateLive {
     pub(crate) fn notify_new_pieces(&self) {
         self.new_pieces_notify.notify_waiters();
     }
+
+    fn reconcile_window(&self, tracker: &mut PieceTracker) {
+        for piece in self.files.take_evicted_pieces() {
+            let bytes = tracker
+                .chunks_mut()
+                .forget_verified(piece, &self.metadata.file_infos);
+            self.stats.have_bytes.fetch_sub(bytes, Ordering::Relaxed);
+        }
+    }
 }
 
 impl TorrentStateLive {
@@ -499,7 +508,10 @@ impl TorrentStateLive {
         let options = PeerConnectionOptions {
             connect_timeout: self.shared.options.peer_connect_timeout,
             read_write_timeout: self.shared.options.peer_read_write_timeout,
-            ..Default::default()
+            keep_alive_interval: self
+                .files
+                .streaming_only()
+                .then_some(Duration::from_secs(5)),
         };
         let peer_connection = PeerConnection::new(
             checked_peer.addr,
@@ -564,7 +576,10 @@ impl TorrentStateLive {
         let options = PeerConnectionOptions {
             connect_timeout: state.shared.options.peer_connect_timeout,
             read_write_timeout: state.shared.options.peer_read_write_timeout,
-            ..Default::default()
+            keep_alive_interval: state
+                .files
+                .streaming_only()
+                .then_some(Duration::from_secs(5)),
         };
         let peer_connection = PeerConnection::new(
             addr,
@@ -807,6 +822,10 @@ impl TorrentStateLive {
         // It should be impossible to make a fatal error after pausing.
         g.fatal_errors_tx.take();
 
+        // A streaming torrent may never reach "finished". Save the last
+        // partial batch of durable pieces before parking the tracker, even
+        // if the final request read less than the periodic flush threshold.
+        g.try_flush_bitv(&self.shared, false);
         let piece_tracker = g
             .pieces
             .take()
@@ -843,9 +862,14 @@ impl TorrentStateLive {
     }
 
     pub(crate) fn update_only_files(&self, only_files: &HashSet<usize>) -> anyhow::Result<()> {
-        let mut g = self.lock_write("update_only_files");
-        let pt = g.get_pieces_mut()?;
-        let hns = pt.update_only_files(&self.metadata.file_infos, only_files)?;
+        let hns = {
+            let mut g = self.lock_write("update_only_files");
+            let pt = g.get_pieces_mut()?;
+            pt.update_only_files(&self.metadata.file_infos, only_files)?
+        };
+        // next_request holds a peer guard before it locks the tracker.
+        // Taking those locks in reverse order here can deadlock playback
+        // when a prefetch selects another file from the playing pack.
         if !hns.finished() {
             self.reconnect_all_not_needed_peers();
         }
@@ -877,12 +901,19 @@ impl TorrentStateLive {
     }
 
     fn on_piece_completed(&self, id: ValidPieceIndex) -> anyhow::Result<()> {
-        if let Err(e) = self.files.on_piece_completed(id) {
-            debug!(?id, "file storage errored in on_piece_completed(): {e:#}");
-        }
         let mut g = self.lock_write("on_piece_completed");
         let locked = &mut **g;
         let pieces = locked.get_pieces_mut()?;
+
+        // Make the piece visible and decide what survives a restart in
+        // one critical section, before any peer can flush the bitfield.
+        if self.files.on_piece_completed(id) {
+            pieces
+                .chunks_mut()
+                .get_have_pieces_mut()
+                .set_temporary(id.get_usize(), true);
+        }
+        pieces.mark_piece_hash_ok(id);
 
         // if we have all the pieces of the file, reopen it read only
         for (idx, file_info) in self
@@ -1091,6 +1122,17 @@ struct PeerHandler {
 }
 
 impl PeerConnectionHandler for &'_ PeerHandler {
+    fn idle_between_reads(&self) -> bool {
+        self.state.files.streaming_only()
+            && self
+                .state
+                .peers
+                .with_live(self.addr, |live| {
+                    !live.bitfield.is_empty() && live.requested_inflight_count() == 0
+                })
+                .unwrap_or(false)
+    }
+
     fn on_connected(&self, connection_time: Duration) {
         self.counters
             .outgoing_connections
@@ -1490,20 +1532,6 @@ impl PeerHandler {
             .with_live_mut(self.addr, "next_request", |live| {
                 let mut g = self.state.lock_write("next_request");
 
-                // A bounded storage backend may have discarded completed
-                // pieces since the previous scheduler tick. Reconcile those
-                // pieces before selecting the next request.
-                let evicted = self.state.files.take_evicted_pieces();
-                if !evicted.is_empty() {
-                    let pieces = g.get_pieces_mut()?;
-                    for piece in evicted {
-                        if !pieces.is_inflight(piece) {
-                            pieces.invalidate_piece(piece);
-                        }
-                    }
-                    self.state.new_pieces_notify.notify_waiters();
-                }
-
                 // Extract references to disjoint fields
                 let TorrentStateLocked {
                     pieces,
@@ -1594,6 +1622,9 @@ impl PeerHandler {
                             // ourselves here spins without letting peer I/O run.
                             return Ok(None);
                         }
+                        // Retire any recycled slot before releasing the
+                        // tracker lock or choosing another request.
+                        self.state.reconcile_window(pieces);
                         trace!("reserved piece {}", piece);
                     }
 
@@ -1986,24 +2017,14 @@ impl PeerHandler {
                     .map(|l| l.read())
             };
 
-            // While we hold per piece lock, noone can steal it.
-            // So we can proceed writing knowing that the piece is ours now and will still be by the time
-            // the write is finished.
-            //
-
-            if !state.files.try_reserve_piece(chunk_info.piece_index)? {
-                let mut g = state.lock_write("requeue_storage_full_piece");
-                if let Ok(pieces) = g.get_pieces_mut() {
-                    pieces.take_inflight(chunk_info.piece_index);
-                    pieces.mark_piece_hash_failed(chunk_info.piece_index);
-                }
-                state.new_pieces_notify.notify_waiters();
-                return Ok(());
-            }
-
+            // The scheduler reserved storage while holding the piece
+            // tracker lock. A late block must never allocate a new slot
+            // and evict a verified one outside that lock.
             if !cfg!(feature = "_disable_disk_write_net_benchmark") {
                 match state.file_ops().write_chunk(addr, piece, chunk_info) {
                     Ok(()) => {}
+                    // Pause or peer teardown returned the reservation.
+                    Err(e) if crate::storage::is_piece_not_available(&e) => return Ok(()),
                     Err(e) => {
                         error!(
                             id = state.shared.id,
@@ -2082,6 +2103,9 @@ impl PeerHandler {
                 Ok(valid) => valid,
                 Err(e) => {
                     if let Ok(pieces) = state.lock_write("check_failed").get_pieces_mut() {
+                        state
+                            .files
+                            .release_piece_reservation(chunk_info.piece_index);
                         pieces.mark_piece_hash_failed(chunk_info.piece_index);
                     }
                     return Err(e);
@@ -2093,7 +2117,6 @@ impl PeerHandler {
                     {
                         let mut g = state.lock_write("mark_piece_downloaded");
                         let pieces = g.get_pieces_mut()?;
-                        pieces.mark_piece_hash_ok(chunk_info.piece_index);
                         pieces.trust(&completed.contributors);
                     }
 

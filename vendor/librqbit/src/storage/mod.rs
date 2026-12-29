@@ -135,6 +135,11 @@ pub trait TorrentStorage: Send + Sync {
         false
     }
 
+    /// Account for anonymous scratch storage outside the directory tree.
+    fn window_metadata(&self) -> Option<std::fs::Metadata> {
+        None
+    }
+
     /// Reserve physical space before the first bytes of a piece are written.
     /// Returning false asks the torrent to requeue the piece without failing.
     fn try_reserve_piece(&self, _piece_index: ValidPieceIndex) -> anyhow::Result<bool> {
@@ -201,16 +206,30 @@ pub trait TorrentStorage: Send + Sync {
     /// This is used to make the underlying object useless when e.g. pausing the torrent.
     fn take(&self) -> anyhow::Result<Box<dyn TorrentStorage>>;
 
-    /// Callback called every time a piece has completed and has been validated.
-    /// Default implementation does nothing, but can be override in trait implementations.
-    fn on_piece_completed(&self, _piece_index: ValidPieceIndex) -> anyhow::Result<()> {
-        Ok(())
+    /// Called after verification with the tracker locked. Return true for
+    /// temporary bytes which must never appear in a restart snapshot.
+    fn on_piece_completed(&self, _piece: ValidPieceIndex) -> bool {
+        false
+    }
+
+    /// Retain a verified scratch piece in the normal file for resume.
+    fn persist_piece(&self, _file: usize, _piece: ValidPieceIndex) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+
+    /// Release the temporary playback window of an idle, paused torrent.
+    fn clear_window(&self) -> anyhow::Result<Vec<ValidPieceIndex>> {
+        Ok(Vec::new())
     }
 }
 
 impl<U: TorrentStorage + ?Sized> TorrentStorage for Box<U> {
     fn streaming_only(&self) -> bool {
         (**self).streaming_only()
+    }
+
+    fn window_metadata(&self) -> Option<std::fs::Metadata> {
+        (**self).window_metadata()
     }
 
     fn try_reserve_piece(&self, piece_index: ValidPieceIndex) -> anyhow::Result<bool> {
@@ -261,7 +280,13 @@ impl<U: TorrentStorage + ?Sized> TorrentStorage for Box<U> {
         (**self).init(shared, metadata)
     }
 
-    fn on_piece_completed(&self, piece_id: ValidPieceIndex) -> anyhow::Result<()> {
-        (**self).on_piece_completed(piece_id)
+    fn on_piece_completed(&self, piece: ValidPieceIndex) -> bool {
+        (**self).on_piece_completed(piece)
+    }
+    fn persist_piece(&self, file: usize, piece: ValidPieceIndex) -> anyhow::Result<bool> {
+        (**self).persist_piece(file, piece)
+    }
+    fn clear_window(&self) -> anyhow::Result<Vec<ValidPieceIndex>> {
+        (**self).clear_window()
     }
 }

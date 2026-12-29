@@ -27,7 +27,7 @@ const MIB: u64 = 1024 * 1024;
 
 /// A title counts as settled this long after it was last watched. Until then
 /// it stays whole: people go back to check a scene, or finish it for someone.
-pub const SETTLED_MS: u64 = 12 * 60 * 60 * 1000;
+pub const SETTLED_MS: u64 = 10 * 60 * 1000;
 /// Opening kept for a quick start: this much video, within these bounds.
 const OPENING_SECONDS: f64 = 30.0;
 const OPENING_BYTES: Range<u64> = 8 * MIB..48 * MIB;

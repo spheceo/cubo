@@ -7,7 +7,6 @@ import {
   buildMagnet,
   closeSession,
   createSession,
-  requestPreviewClip,
   sessionMediaUrl,
   shipClientLog,
   waitForSession,
@@ -16,13 +15,13 @@ import {
 } from '@/lib/local-engine';
 import { previewStart } from '@/lib/preview-start';
 import {
+  dailyClip,
   loadDailyChoice,
   resolveDailyPreview,
   saveDailyChoice,
   todayStamp,
 } from '@/lib/preview-clip';
-import { rankFastPreviewStreams, rankPreviewStreams } from '@/lib/stream-select';
-import { fetchStreams } from '@/lib/stream-cache';
+import { rankPreviewStreams } from '@/lib/stream-select';
 import { onCacheClear } from '@/lib/cache-events';
 import { useCore } from './core-provider';
 
@@ -95,18 +94,56 @@ async function racePreviewSessions(
   }
 }
 
-export function AutoPreview({
+type PreviewProps = {
+  item: MediaDetails;
+  videoClassName?: string;
+  controlClassName?: string;
+  onActiveChange?: (active: boolean) => void;
+};
+
+export function AutoPreview(props: PreviewProps) {
+  const anchor = useRef<HTMLSpanElement>(null);
+  const [visible, setVisible] = useState(false);
+  const [finished, setFinished] = useState<string | null>(null);
+  const key = `${props.item.mediaType}:${props.item.id}`;
+  useEffect(() => {
+    const element = anchor.current;
+    if (!element) return;
+    const motion = window.matchMedia('(prefers-reduced-motion: reduce)');
+    let inView = !('IntersectionObserver' in window);
+    const update = () => setVisible(inView && !document.hidden && !motion.matches);
+    const observer = inView ? null : new IntersectionObserver(([entry]) => {
+      inView = entry.isIntersecting && entry.intersectionRatio >= 0.1;
+      update();
+    }, { threshold: 0.1 });
+    observer?.observe(element);
+    document.addEventListener('visibilitychange', update);
+    motion.addEventListener('change', update);
+    update();
+    return () => {
+      observer?.disconnect();
+      document.removeEventListener('visibilitychange', update);
+      motion.removeEventListener('change', update);
+    };
+  }, []);
+
+  return (
+    <>
+      <span ref={anchor} aria-hidden="true" className="pointer-events-none absolute inset-0" />
+      {visible && finished !== key && props.item.imdbId ? (
+        <VisiblePreview key={key} {...props} onFinish={() => setFinished(key)} />
+      ) : null}
+    </>
+  );
+}
+
+function VisiblePreview({
   item,
   videoClassName = 'absolute inset-0 -z-20 h-full w-full object-cover',
   controlClassName = 'absolute bottom-8 right-5 z-20 sm:bottom-10 sm:right-8',
   onActiveChange,
-}: {
-  item: MediaDetails;
-  videoClassName?: string;
-  controlClassName?: string;
-  /** Fires when the preview takes over the artwork, and again when it ends. */
-  onActiveChange?: (active: boolean) => void;
-}) {
+  onFinish,
+}: PreviewProps & { onFinish: () => void }) {
   const { connect } = useCore();
   const itemRef = useRef(item);
   itemRef.current = item;
@@ -125,6 +162,20 @@ export function AutoPreview({
     activeChangeRef.current?.(previewActive);
   }, [previewActive]);
 
+  useEffect(() => () => activeChangeRef.current?.(false), []);
+
+  useEffect(() => {
+    const video = videoRef.current;
+    if (!video) return;
+    return () => {
+      // Capture the mounted element. React clears the ref on unmount.
+      gsap.killTweensOf(video);
+      video.pause();
+      video.removeAttribute('src');
+      video.load();
+    };
+  }, [previewUrl]);
+
   useEffect(() => {
     setPreviewUrl(null);
     setPreviewActive(false);
@@ -134,7 +185,7 @@ export function AutoPreview({
     previewEpisodeRef.current = null;
 
     const item = itemRef.current;
-    if (!item.imdbId || window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+    if (!item.imdbId) return;
     let cancelled = false;
     const abort = new AbortController();
     let previewCore: string | null = null;
@@ -147,8 +198,6 @@ export function AutoPreview({
       if (previewCore && previewCore !== baseUrl) return;
       cancelled = true;
       abort.abort();
-      videoRef.current?.pause();
-      videoRef.current?.removeAttribute('src');
       releaseSession();
       setPreviewUrl(null);
       setPreviewActive(false);
@@ -158,55 +207,24 @@ export function AutoPreview({
       try {
         const plan = resolveDailyPreview(item);
         if (!plan) return;
-        const { target, fraction, mediaKey, cacheKey } = plan;
+        const { target, mediaKey } = plan;
         previewEpisodeRef.current = target;
-
-        const [connection, streams] = await Promise.all([
-          connect(),
-          fetchStreams(
-            item.mediaType,
-            item.imdbId as string,
-            target?.season,
-            target?.episode,
-          ),
-        ]);
+        const connection = await connect();
         previewCore = connection.baseUrl;
         if (cancelled) return;
-
-        const episodeHint = target ? { season: target.season, episode: target.episode } : null;
-        const fastCandidates = rankFastPreviewStreams(
-          streams,
-          item.originalLanguage,
-          episodeHint,
-        ).slice(0, 2);
-
-        if (fastCandidates.length > 0) {
-          const clip = await requestPreviewClip(
-            connection,
-            {
-              cacheKey,
-              mediaKey,
-              title: item.title,
-              fraction,
-              sources: fastCandidates.map((source) => ({
-                magnet: buildMagnet(source),
-                fileIndex: source.fileIdx ?? null,
-              })),
-            },
-            abort.signal,
-          );
-          if (cancelled) return;
-          if (clip) {
-            clipModeRef.current = true;
-            shipClientLog(connection, 'info', 'preview_clip_ready', {
-              media_key: mediaKey,
-              cached: clip.cached,
-            });
-            setPreviewUrl(clip.url);
-            return;
-          }
+        const { clip, streams } = await dailyClip(connection, item, plan, abort.signal);
+        if (cancelled) return;
+        if (clip) {
+          clipModeRef.current = true;
+          shipClientLog(connection, 'info', 'preview_clip_ready', {
+            media_key: mediaKey,
+            cached: clip.cached,
+          });
+          setPreviewUrl(clip.url);
+          return;
         }
 
+        const episodeHint = target ? { season: target.season, episode: target.episode } : null;
         const fallbackSources = rankPreviewStreams(
           streams,
           item.originalLanguage,
@@ -248,8 +266,6 @@ export function AutoPreview({
       // titles would otherwise stack concurrent 500 ms poll loops.
       abort.abort();
       window.clearTimeout(idle);
-      videoRef.current?.pause();
-      videoRef.current?.removeAttribute('src');
       releaseSession();
     };
   }, [connect, item.mediaType, item.id, item.imdbId]);
@@ -280,8 +296,7 @@ export function AutoPreview({
             video.pause();
             video.muted = true;
             video.volume = 1;
-            setMuted(true);
-            setPreviewActive(false);
+            onFinish();
           },
         });
       return () => timeline.kill();
@@ -333,7 +348,7 @@ export function AutoPreview({
         if (video === videoRef.current && video.isConnected && !video.paused) setPreviewActive(true);
       })
       .catch(() => {
-        startedRef.current = false;
+        if (video === videoRef.current && video.isConnected) onFinish();
       });
   }
 
@@ -375,7 +390,8 @@ export function AutoPreview({
         onLoadedMetadata={positionPreview}
         onCanPlay={startPreview}
         onSeeked={startPreview}
-        onError={() => setPreviewActive(false)}
+        onError={onFinish}
+        onEnded={onFinish}
         className={`invisible opacity-0 ${videoClassName}`}
       />
       {previewActive ? (

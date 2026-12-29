@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 
 pub const SAMPLE_RATE: u32 = 16_000;
@@ -24,6 +24,7 @@ pub const FRAME_MS: usize = 20; // 50 Hz frame rate -> 320 samples per frame
 pub const FRAME_HOP: usize = (SAMPLE_RATE as usize * FRAME_MS) / 1000; // 320
 pub const FFT_WIN: usize = 512; // 32 ms window for STFT
 
+pub const MIN_WINDOW_SECONDS: usize = 24;
 const FRAME_SECONDS: f64 = FRAME_MS as f64 / 1000.0;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -259,9 +260,47 @@ pub fn align_candidates(
     candidates: &[SyncCandidate],
     max_offset_seconds: f64,
 ) -> Option<SyncMatch> {
-    if audio_vad.len() < 500 || !audio_start.is_finite() || !max_offset_seconds.is_finite() {
+    if audio_vad.len() < MIN_WINDOW_SECONDS * 1000 / FRAME_MS
+        || !audio_start.is_finite()
+        || !max_offset_seconds.is_finite()
+    {
         return None;
     }
+    let audio_duration = audio_vad.len() as f64 * FRAME_SECONDS;
+    let mut scored = score_window(audio_vad, audio_start, candidates, max_offset_seconds, 5)?;
+    // Searching minutes of possible offsets on a short sample routinely
+    // matches unrelated dialogue. Require independent agreement on both
+    // halves before moving a track by more than two seconds.
+    scored.retain(|score| {
+        if score.offset_seconds.abs() <= 2.0 {
+            return true;
+        }
+        if audio_duration < 60.0 {
+            return false;
+        }
+        let (first, second) = audio_vad.split_at(audio_vad.len() / 2);
+        let candidate = std::slice::from_ref(&candidates[score.candidate_index]);
+        [
+            (first, audio_start),
+            (second, audio_start + first.len() as f64 * FRAME_SECONDS),
+        ]
+        .into_iter()
+        .all(|(samples, start)| {
+            score_window(samples, start, candidate, max_offset_seconds, 3)
+                .and_then(|scores| scores.into_iter().next())
+                .is_some_and(|part| (part.offset_seconds - score.offset_seconds).abs() <= 0.40)
+        })
+    });
+    select_match(scored, candidates, audio_start, audio_duration)
+}
+
+fn score_window(
+    audio_vad: &[f32],
+    audio_start: f64,
+    candidates: &[SyncCandidate],
+    max_offset_seconds: f64,
+    min_dialogue: usize,
+) -> Option<Vec<CandidateScore>> {
     let audio_len = audio_vad.len();
     let audio_duration = audio_len as f64 * FRAME_SECONDS;
     let audio_end = audio_start + audio_duration;
@@ -378,7 +417,7 @@ pub fn align_candidates(
                 !cue.non_speech && cue.start < cue_window_end && cue.end > cue_window_start
             })
             .count();
-        if z_score >= 3.3 && margin >= 0.85 && overlapping_speech_cues >= 3 {
+        if z_score >= 3.3 && margin >= 0.85 && overlapping_speech_cues >= min_dialogue {
             let z_part = (z_score / 7.0).clamp(0.0, 1.0);
             let margin_part = (margin / 2.5).clamp(0.0, 1.0);
             let confidence = (0.7 * z_part + 0.3 * margin_part).clamp(0.0, 1.0);
@@ -403,6 +442,15 @@ pub fn align_candidates(
         }
     }
 
+    Some(scored)
+}
+
+fn select_match(
+    mut scored: Vec<CandidateScore>,
+    candidates: &[SyncCandidate],
+    audio_start: f64,
+    audio_duration: f64,
+) -> Option<SyncMatch> {
     if scored.is_empty() {
         return None;
     }
@@ -505,7 +553,12 @@ pub async fn extract_pcm_from_hls(
     if segments.is_empty() {
         return Err("no converted segments are available".into());
     }
-    let first_segment = tokio::fs::read(&segments[0])
+    let mut first_segment = Vec::new();
+    tokio::fs::File::open(&segments[0])
+        .await
+        .map_err(|error| format!("could not open first converted segment: {error}"))?
+        .take(128 * 1024)
+        .read_to_end(&mut first_segment)
         .await
         .map_err(|error| format!("could not read first converted segment: {error}"))?;
     let start = crate::fmp4::audio_start_time(&init, &first_segment)
@@ -580,6 +633,7 @@ pub async fn extract_pcm_from_hls(
 pub async fn extract_pcm_from_direct(
     ffmpeg: &Path,
     stream_url: &str,
+    audio_index: Option<u32>,
     start_seconds: f64,
     duration_seconds: f64,
 ) -> Result<(f64, Vec<i16>), String> {
@@ -595,7 +649,11 @@ pub async fn extract_pcm_from_direct(
             .args(["-ss", &format!("{start:.3}")])
             .args(["-i", stream_url])
             .args(["-t", &format!("{duration:.3}")])
-            .args(["-map", "0:a:0", "-vn"])
+            .args([
+                "-map",
+                &audio_index.map_or_else(|| "0:a:0".into(), |i| format!("0:{i}")),
+                "-vn",
+            ])
             .args(["-ac", "1", "-ar", "16000", "-f", "s16le", "pipe:1"])
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -741,6 +799,27 @@ mod tests {
         assert_alignment_at_offset(4.35);
         assert_alignment_at_offset(-7.80);
         assert_alignment_at_offset(0.0);
+    }
+
+    #[test]
+    fn large_corrections_need_two_matching_samples() {
+        let cues = true_dialogue_cues();
+        let vad = rasterize_cues(&cues, 0.0, 3000);
+        let mut track = SyncCandidate {
+            id: "other-cut".into(),
+            cues: shifted_cues(&cues, -107.68),
+        };
+        for count in [595, 1500, 2999] {
+            assert!(align_candidates(&vad[..count], 0.0, &[track.clone()], 120.0).is_none());
+        }
+        let matched = align_candidates(&vad, 0.0, &[track.clone()], 120.0).unwrap();
+        assert!((matched.offset_seconds + 107.68).abs() < 0.04);
+        // An edit after the break makes a single global shift unsafe.
+        for cue in track.cues.iter_mut().skip(8) {
+            cue.start += 1.4;
+            cue.end += 1.4;
+        }
+        assert!(align_candidates(&vad, 0.0, &[track], 120.0).is_none());
     }
 
     #[test]

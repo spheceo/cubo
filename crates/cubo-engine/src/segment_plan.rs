@@ -11,7 +11,9 @@
 pub const TARGET_SECONDS: f64 = 6.0;
 /// The player shows nothing before it has a whole segment, so the first ones
 /// at the position a session opens at are shorter (when the keyframes allow).
-const OPENING_TARGETS: [f64; 2] = [2.0, 4.0];
+/// Otherwise the third segment can span two long GOPs and arrive after
+/// the first two have run out on a source just faster than playback.
+const OPENING_TARGETS: [f64; 4] = [2.0, 4.0, 4.0, 4.0];
 /// Without a keyframe index the grid must be coarse enough that almost every
 /// cell contains a keyframe.
 const GRID_SECONDS: f64 = 10.0;
@@ -177,17 +179,32 @@ mod tests {
     fn first_segments_where_playback_opens_are_short() {
         let keyframes: Vec<f64> = (0..40).map(f64::from).collect();
         let from_start = SegmentPlan::from_keyframes(&keyframes, 40.0, 0.0);
-        assert_eq!(from_start.starts[..5], [0.0, 2.0, 6.0, 12.0, 18.0]);
+        assert_eq!(from_start.starts[..6], [0.0, 2.0, 6.0, 10.0, 14.0, 20.0]);
 
         // Resuming at 0:20.4 starts a segment right there, and the ones after
         // it grow back to full length.
         let resumed = SegmentPlan::from_keyframes(&keyframes, 40.0, 20.4);
-        assert_eq!(resumed.starts, vec![0.0, 6.0, 12.0, 18.0, 20.0, 22.0, 26.0, 32.0, 38.0]);
+        assert_eq!(
+            resumed.starts,
+            vec![0.0, 6.0, 12.0, 18.0, 20.0, 22.0, 26.0, 30.0, 34.0]
+        );
         assert_eq!(resumed.index_at(20.4), 4);
 
         // Sparse keyframes leave nothing to shorten.
         let sparse = SegmentPlan::from_keyframes(&[0.0, 10.0, 20.0, 30.0], 40.0, 12.0);
         assert_eq!(sparse.starts, vec![0.0, 10.0, 20.0, 30.0]);
+    }
+
+    #[test]
+    fn opening_does_not_double_the_third_request_on_four_second_keyframes() {
+        let points = [
+            0.0, 4.213, 6.131, 7.549, 8.425, 9.468, 12.638, 16.808, 21.021, 23.357,
+        ];
+        let plan = SegmentPlan::from_keyframes(&points, 30.0, 0.0);
+        assert_eq!(
+            plan.starts[..6],
+            [0.0, 4.213, 8.425, 12.638, 16.808, 23.357]
+        );
     }
 
     #[test]

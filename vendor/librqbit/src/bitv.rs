@@ -12,6 +12,8 @@ pub trait BitV: Send + Sync {
     fn into_dyn(self) -> Box<dyn BitV>;
     fn as_bytes(&self) -> &[u8];
     fn flush(&mut self, flush_async: bool) -> anyhow::Result<()>;
+    /// Memory-only bitfields have no restart state to filter.
+    fn set_temporary(&mut self, _index: usize, _temporary: bool) {}
 }
 
 pub type BoxBitV = Box<dyn BitV>;
@@ -22,6 +24,7 @@ struct DiskFlushRequest {
 
 pub struct DiskBackedBitV {
     bv: BitBox<u8, Msb0>,
+    temporary: std::collections::HashSet<usize>,
     flush_tx: tokio::sync::mpsc::UnboundedSender<DiskFlushRequest>,
 }
 
@@ -30,7 +33,7 @@ impl Drop for DiskBackedBitV {
         if self
             .flush_tx
             .send(DiskFlushRequest {
-                snapshot: self.bv.clone(),
+                snapshot: self.snapshot(),
             })
             .is_err()
         {
@@ -98,7 +101,19 @@ impl DiskBackedBitV {
                 Ok::<_, anyhow::Error>(())
             },
         );
-        Ok(Self { bv, flush_tx: tx })
+        Ok(Self {
+            bv,
+            flush_tx: tx,
+            temporary: Default::default(),
+        })
+    }
+
+    fn snapshot(&self) -> BitBox<u8, Msb0> {
+        let mut saved = self.bv.clone();
+        for &piece in &self.temporary {
+            saved.set(piece, false);
+        }
+        saved
     }
 }
 
@@ -126,6 +141,14 @@ impl BitV for BitBox<u8, Msb0> {
 }
 
 impl BitV for DiskBackedBitV {
+    fn set_temporary(&mut self, index: usize, temporary: bool) {
+        if temporary {
+            self.temporary.insert(index);
+        } else {
+            self.temporary.remove(&index);
+        }
+    }
+
     fn as_slice(&self) -> &BitSlice<u8, Msb0> {
         self.bv.as_bitslice()
     }
@@ -140,7 +163,7 @@ impl BitV for DiskBackedBitV {
 
     fn flush(&mut self, _flush_async: bool) -> anyhow::Result<()> {
         let req = DiskFlushRequest {
-            snapshot: self.bv.clone(),
+            snapshot: self.snapshot(),
         };
         self.flush_tx.send(req).context("flusher task is dead")
     }
@@ -151,6 +174,10 @@ impl BitV for DiskBackedBitV {
 }
 
 impl BitV for Box<dyn BitV> {
+    fn set_temporary(&mut self, index: usize, temporary: bool) {
+        (**self).set_temporary(index, temporary)
+    }
+
     fn as_slice(&self) -> &BitSlice<u8, Msb0> {
         (**self).as_slice()
     }
@@ -169,5 +196,34 @@ impl BitV for Box<dyn BitV> {
 
     fn into_dyn(self) -> Box<dyn BitV> {
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_snapshot_excludes_volatile_pieces_even_on_drop() {
+        let (flush_tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut bits = DiskBackedBitV {
+            bv: BitVec::from_vec(vec![0xff, 0x81]).into_boxed_bitslice(),
+            temporary: Default::default(),
+            flush_tx,
+        };
+        bits.set_temporary(1, true);
+        bits.set_temporary(8, true);
+        bits.flush(true).unwrap();
+        assert_eq!(
+            rx.try_recv().unwrap().snapshot.as_raw_slice(),
+            &[0xbf, 0x01]
+        );
+        assert_eq!(bits.as_bytes(), &[0xff, 0x81]);
+        bits.set_temporary(8, false);
+        drop(bits);
+        assert_eq!(
+            rx.try_recv().unwrap().snapshot.as_raw_slice(),
+            &[0xbf, 0x81]
+        );
     }
 }

@@ -3,9 +3,9 @@
 //! position.
 //!
 //! Every playback decision in Core reads from here instead of inferring
-//! "what is the viewer doing" from request timing. The session's torrent
-//! uses ordinary whole-file storage, so a file being watched is never
-//! evicted underneath the player; cache limits apply to everything else.
+//! "what is the viewer doing" from request timing. Open sessions protect
+//! their source from eviction. Readers share a rolling window of verified
+//! pieces and refetch any missing data when the viewer seeks.
 
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
@@ -24,11 +24,12 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
 
 use crate::mkv_index::{self, ByteSource, MkvIndex};
+use crate::mkv_index::subtitles::{CaptionIndex, TextTrack, Window as CaptionWindow};
 use crate::mp4_index::{self, ByteMap};
 use crate::remuxer::{RemuxInput, RemuxStatus, Remuxer, VideoTranscode};
 use crate::segment_plan::SegmentPlan;
 use crate::source_memory::{SourceMemory, MAX_PEERS};
-use crate::store::CoreStore;
+use crate::store::{CacheEntry, CoreStore};
 use crate::transcode::{AudioTrack, MediaProbe, TranscodeManager};
 use crate::trim::{Need, Trim};
 
@@ -41,6 +42,10 @@ const RESOLVE_TIMEOUT: Duration = Duration::from_secs(45);
 /// Probe results and keyframe indexes kept per source file. A prefetch
 /// fills them so the real session skips straight to ready.
 const MEDIA_CACHE_ENTRIES: usize = 64;
+/// Paused torrents retain file descriptors for every file in their pack.
+const MAX_IDLE_TORRENTS: usize = 6;
+/// Shared by every reader of a torrent, including episodes in a pack.
+const PLAYBACK_WINDOW: u64 = 192 * 1024 * 1024;
 const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(60);
 /// A session nobody has heard from in this long is closed. The client
 /// heartbeats every few seconds even while paused, so this only fires
@@ -52,13 +57,14 @@ const STALL_FAILURE: Duration = Duration::from_secs(120);
 /// How long a closed session's torrent keeps its peers before pausing, in
 /// case the client opens a replacement session on the same source.
 const PAUSE_GRACE: Duration = Duration::from_secs(15);
-/// The next episode in a pack that is playing gets its opening pulled
+/// The next episode of a playing session gets its opening pulled
 /// onto disk, not just its header: the player skips the recap on entry
 /// (often 60–110 s in), and that seek used to land on pieces nobody had
 /// fetched, stalling the episode seconds after auto-next.
 const PREFETCH_OPENING_SECONDS: f64 = 180.0;
-/// Caps the warm-up for high-bitrate files (about three minutes of 1080p).
-const PREFETCH_OPENING_MAX_BYTES: u64 = 192 * 1024 * 1024;
+/// Leave at least half of a pack's rolling window for the current episode.
+const PREFETCH_OPENING_MAX_BYTES: u64 = PLAYBACK_WINDOW / 2;
+const NEXT_EPISODE_GRACE: Duration = Duration::from_secs(5 * 60);
 const PREFETCH_OPENING_TIMEOUT: Duration = Duration::from_secs(90);
 const PREFETCH_PREVIEW_WARM_BYTES: u64 = 8 * 1024 * 1024;
 /// How much of the movie playback needs to get going, and at most.
@@ -86,6 +92,9 @@ pub struct CreateSessionRequest {
     pub file_index: Option<usize>,
     #[serde(default)]
     pub resume_seconds: Option<f64>,
+    /// On prefetch only, the still-playing episode this one follows.
+    #[serde(default)]
+    pub next_for_session: Option<String>,
     /// Whether the browser can decode HEVC through MSE.
     #[serde(default)]
     pub hevc: bool,
@@ -204,6 +213,7 @@ struct Inner {
     mode: Option<Mode>,
     duration: Option<f64>,
     remuxer: Option<Arc<Remuxer>>,
+    captions: Option<Arc<CaptionIndex>>,
     audio_tracks: Vec<AudioTrack>,
     audio_index: Option<u32>,
     video_fps: Option<f64>,
@@ -212,6 +222,7 @@ struct Inner {
     last_seen: Instant,
     position: f64,
     playing: bool,
+    next_torrent: Option<(usize, Instant)>,
 }
 
 pub struct PlaybackSession {
@@ -265,6 +276,8 @@ pub struct SessionStatus {
     /// The file's audio tracks and the one playing, once ready.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub audio_tracks: Vec<AudioTrack>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub embedded_subtitles: Vec<TextTrack>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub audio_index: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -351,6 +364,26 @@ impl PlaybackSession {
         self.update(|inner| inner.mode)
     }
 
+    /// Called on a blocking worker. Keep the session mutex out of disk I/O.
+    pub fn subtitle_window(&self, number: u32, position: f64) -> Option<CaptionWindow> {
+        let (source, index) = self.update(|inner| {
+            Some((inner.source.clone()?, inner.captions.clone()?))
+        })?;
+        let track = index.tracks.iter().find(|track| track.number == number)?;
+        Some(
+            index.window(track, position, source.file_len, |offset, buf| {
+                source
+                    .handle
+                    .read_verified(source.file_index, offset, buf)
+                    .unwrap_or(0)
+            }),
+        )
+    }
+
+    pub fn audio_index(&self) -> Option<u32> {
+        self.update(|inner| inner.audio_index)
+    }
+
     pub fn file_index(&self) -> Option<usize> {
         self.update(|inner| inner.source.as_ref().map(|source| source.file_index))
     }
@@ -409,6 +442,13 @@ impl PlaybackSession {
     }
 }
 
+/// Keep another reader from re-opening the torrent until the associated
+/// files, piece record and any unclaimed siblings have all been removed.
+pub(crate) struct Eviction {
+    _lock: Option<std::fs::File>,
+    pub needs_rqbit_delete: bool,
+}
+
 pub struct SessionManager {
     rqbit: Arc<librqbit::Session>,
     rqbit_port: u16,
@@ -432,8 +472,8 @@ pub struct SessionManager {
     sessions: Mutex<HashMap<String, Arc<PlaybackSession>>>,
     /// Probe + keyframe index per `info_hash:file_index`.
     media_cache: Mutex<HashMap<String, (MediaProbe, Option<MkvIndex>)>>,
-    /// One probe per file at a time: a prefetch and the session that
-    /// follows it on the same file share the first result.
+    /// The hash coordinates preview metadata with a title prefetch.
+    /// A separate hash:file key shares the probe for that specific file.
     media_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Keyframe `(seconds, byte offset)` points per `info_hash:file_index`,
     /// for mapping downloaded pieces to movie time.
@@ -570,6 +610,12 @@ impl SessionManager {
             let mut ids = HashSet::new();
             let mut requested = Vec::new();
             for session in sessions.values().filter(|session| session.is_live()) {
+                if let Some((next, _)) = session
+                    .update(|inner| inner.next_torrent)
+                    .filter(|(_, until)| *until > Instant::now())
+                {
+                    ids.insert(next);
+                }
                 match (session.torrent_id(), session.requested_hash) {
                     (Some(id), _) => {
                         ids.insert(id);
@@ -604,12 +650,25 @@ impl SessionManager {
         ids
     }
 
-    fn is_prefetching(&self, torrent_id: usize) -> bool {
-        self.prefetching
-            .lock()
-            .unwrap()
-            .values()
-            .any(|id| *id == Some(torrent_id))
+    pub fn managed_torrents(&self) -> Vec<ManagedTorrentHandle> {
+        self.rqbit
+            .with_torrents(|all| all.map(|(_, handle)| handle.clone()).collect())
+    }
+
+    /// The engine already owns these handles. Avoid an HTTP round trip and
+    /// a redundant pause/start every five seconds for every parked torrent.
+    pub async fn apply_download_window(&self, critical: bool) {
+        let live = self.live_torrent_ids();
+        for handle in self.managed_torrents() {
+            let wanted = !critical
+                && (live.contains(&handle.id().to_string())
+                    || self.is_prefetching_hash(&handle.info_hash().as_string()));
+            if wanted && handle.is_paused() {
+                let _ = self.rqbit.unpause(&handle).await;
+            } else if !wanted && !handle.is_paused() {
+                let _ = self.rqbit.pause(&handle).await;
+            }
+        }
     }
 
     fn is_prefetching_hash(&self, info_hash: &str) -> bool {
@@ -642,6 +701,8 @@ impl SessionManager {
         self.media_cache.lock().unwrap().clear();
         self.byte_maps.lock().unwrap().clear();
         self.parked.lock().unwrap().clear();
+        self.peers_saved.lock().unwrap().clear();
+        self.warm_grace.lock().unwrap().clear();
         self.claims.lock().unwrap().clear();
         let _ = std::fs::remove_dir_all(&self.metadata_dir);
         let _ = std::fs::remove_dir_all(&self.piece_state_dir);
@@ -654,7 +715,29 @@ impl SessionManager {
         // Core keeps an open file and a shared lock for every evicted title.
         self.claims.lock().unwrap().remove(info_hash);
         self.peers_saved.lock().unwrap().remove(info_hash);
+        self.release_indexes(info_hash);
+        let managed: HashSet<_> = self
+            .managed_torrents()
+            .iter()
+            .map(|handle| handle.id())
+            .collect();
+        self.parked
+            .lock()
+            .unwrap()
+            .retain(|id| managed.contains(id));
         let _ = std::fs::remove_file(self.piece_state_dir.join(format!("{info_hash}.bitv")));
+    }
+
+    fn release_indexes(&self, info_hash: &str) {
+        let prefix = format!("{info_hash}:");
+        self.media_cache
+            .lock()
+            .unwrap()
+            .retain(|key, _| !key.starts_with(&prefix));
+        self.byte_maps
+            .lock()
+            .unwrap()
+            .retain(|key, _| !key.starts_with(&prefix));
     }
 
     /// Whether a session, a prefetch or a warm torrent uses this source.
@@ -688,6 +771,92 @@ impl SessionManager {
         }
     }
 
+    /// Drop old download handles just as on restart, retaining their files,
+    /// verified piece maps and probes. The live set includes source races,
+    /// title warm-ups and the pending episode, irrespective of recency.
+    pub(crate) async fn release_idle_handles(&self, entries: &[CacheEntry]) {
+        if !cfg!(unix) || entries.len() <= MAX_IDLE_TORRENTS {
+            return;
+        }
+        let mut idle: Vec<_> = entries
+            .iter()
+            .filter(|entry| entry.torrent_id.is_some())
+            .filter(|entry| self.managed(&entry.info_hash).is_some_and(|handle| handle.is_paused()))
+            .filter(|entry| !self.in_use(&entry.info_hash))
+            .collect();
+        idle.sort_unstable_by_key(|entry| std::cmp::Reverse(entry.last_accessed_at));
+        for entry in idle.into_iter().skip(MAX_IDLE_TORRENTS) {
+            if self.detach_idle(&entry.info_hash).await.is_some() {
+                self.release_indexes(&entry.info_hash);
+            }
+        }
+    }
+
+    async fn lock_idle(&self, info_hash: &str) -> Option<std::fs::File> {
+        // From here on a session opening this source waits in `claim`. One
+        // that got past it is already in the list `in_use` looks at.
+        let lock = std::fs::File::open(self.metadata_path(info_hash)).ok()?;
+        let ours = self.claims.lock().unwrap().remove(info_hash).is_some();
+        if lock.try_lock().is_err() || self.in_use(info_hash) {
+            drop(lock);
+            if ours {
+                self.claim(info_hash).await;
+            }
+            return None;
+        }
+        Some(lock)
+    }
+
+    pub(crate) async fn reserve_eviction(&self, info_hash: &str) -> Option<Eviction> {
+        if self.in_use(info_hash) {
+            return None;
+        }
+        // Older cache entries can lack saved metadata. Only skip the
+        // fallback delete when we hold the lock and know rqbit detached it.
+        let lock = if cfg!(unix) && self.metadata_path(info_hash).try_exists().ok()? {
+            Some(self.lock_idle(info_hash).await?)
+        } else {
+            None
+        };
+        Some(Eviction {
+            needs_rqbit_delete: lock.is_none() || self.managed(info_hash).is_some(),
+            _lock: lock,
+        })
+    }
+
+    pub(crate) async fn cancel_eviction(&self, guard: Eviction, info_hash: &str) {
+        drop(guard);
+        if self.managed(info_hash).is_some() {
+            self.claim(info_hash).await;
+        }
+    }
+
+    /// Return the exclusive metadata lock to the caller. No source files
+    /// are removed, even when a trim immediately follows this operation.
+    async fn detach_idle(&self, info_hash: &str) -> Option<std::fs::File> {
+        let lock = self.lock_idle(info_hash).await?;
+        if let Some(handle) = self.managed(info_hash) {
+            // rqbit holds its own copy of the piece record. The next session
+            // adds the torrent again from the saved one, as after a restart.
+            if let Err(error) = self
+                .rqbit
+                .delete(TorrentIdOrHash::Id(handle.id()), false)
+                .await
+            {
+                tracing::warn!(target: "engine", info_hash, %error, "could not release an idle source");
+                drop(lock);
+                self.claim(info_hash).await;
+                return None;
+            }
+            self.parked.lock().unwrap().remove(&handle.id());
+            self.peers_saved.lock().unwrap().remove(info_hash);
+            if let Err(error) = self.store.forget_torrent_id(info_hash).await {
+                tracing::warn!(target: "engine", info_hash, %error, "could not update the cache index");
+            }
+        }
+        Some(lock)
+    }
+
     /// Shrinks an idle source to what `need` says the viewer still wants of
     /// each file (see `trim`), and returns the bytes given back. Does nothing
     /// to a source in use, here or in another Core.
@@ -715,31 +884,9 @@ impl SessionManager {
             return 0;
         }
 
-        // From here on a session opening this source waits in `claim`. One
-        // that got past it is already in the list `in_use` looks at.
-        let ours = self.claims.lock().unwrap().remove(info_hash).is_some();
-        let Ok(lock) = std::fs::File::open(&path) else {
+        let Some(lock) = self.detach_idle(info_hash).await else {
             return 0;
         };
-        if lock.try_lock().is_err() || self.in_use(info_hash) {
-            drop(lock);
-            if ours {
-                self.claim(info_hash).await;
-            }
-            return 0;
-        }
-        if let Some(handle) = self.managed(info_hash) {
-            // rqbit holds its own copy of the piece record. The next session
-            // adds the torrent again from the saved one, as after a restart.
-            self.parked.lock().unwrap().remove(&handle.id());
-            if let Err(error) = self.rqbit.delete(TorrentIdOrHash::Id(handle.id()), false).await {
-                tracing::warn!(target: "engine", info_hash, %error, "could not release a source to trim it");
-                return 0;
-            }
-            if let Err(error) = self.store.forget_torrent_id(info_hash).await {
-                tracing::warn!(target: "engine", info_hash, %error, "could not update the cache index");
-            }
-        }
         // The record may have moved on since, so look again.
         let Some(trim) = plan() else {
             return 0;
@@ -838,6 +985,7 @@ impl SessionManager {
                 mode: None,
                 duration: None,
                 remuxer: None,
+                captions: None,
                 audio_tracks: Vec::new(),
                 audio_index: None,
                 video_fps: None,
@@ -846,6 +994,7 @@ impl SessionManager {
                 last_seen: Instant::now(),
                 position: request.resume_seconds.unwrap_or(0.0).max(0.0),
                 playing: false,
+                next_torrent: None,
             }),
             startup: Mutex::new(None),
         });
@@ -894,6 +1043,17 @@ impl SessionManager {
         if let Some(remuxer) = remuxer {
             remuxer.close();
         }
+        if let Some((next, _)) = session
+            .update(|inner| inner.next_torrent.take())
+            .filter(|(_, until)| *until > Instant::now())
+        {
+            self.warm_grace
+                .lock()
+                .unwrap()
+                .entry(next)
+                .and_modify(|until| *until = (*until).max(Instant::now() + PAUSE_GRACE))
+                .or_insert_with(|| Instant::now() + PAUSE_GRACE);
+        }
         // The file stays on disk as ordinary cache. Stop spending bandwidth on
         // it unless another live session is watching the same torrent. A
         // source that never played (it lost a startup race, or the viewer
@@ -906,11 +1066,26 @@ impl SessionManager {
         // same torrent), and so does a prefetch still warming it.
         if let Some(source) = source {
             self.remember_peers(&source);
+            let position = session.update(|inner| inner.position);
+            // Maintenance also respects the handoff grace while a new
+            // session attaches or the old one saves its resume pieces.
+            let deadline = Instant::now() + PAUSE_GRACE;
+            self.warm_grace
+                .lock()
+                .unwrap()
+                .entry(source.torrent_id)
+                .and_modify(|until| *until = (*until).max(deadline))
+                .or_insert(deadline);
+            if served && position > 0.0 {
+                self.keep_resume(&source, position).await;
+            }
             let manager = self.clone();
             tokio::spawn(async move {
                 tokio::time::sleep(PAUSE_GRACE).await;
-                if manager.live_info_hashes().contains(&source.info_hash)
-                    || manager.is_prefetching(source.torrent_id)
+                if manager
+                    .live_torrent_ids()
+                    .contains(&source.torrent_id.to_string())
+                    || manager.is_prefetching_hash(&source.info_hash)
                 {
                     return;
                 }
@@ -924,6 +1099,33 @@ impl SessionManager {
     }
 
     async fn sweep(self: &Arc<Self>) {
+        self.media_locks
+            .lock()
+            .unwrap()
+            .retain(|_, lock| Arc::strong_count(lock) > 1);
+        // Only the private scratch file is released. Never truncate or
+        // punch holes in a source that an open session might still read.
+        let open = self.open_info_hashes();
+        let live = self.live_torrent_ids();
+        let idle: Vec<_> = self
+            .managed_torrents()
+            .into_iter()
+            .filter(|handle| {
+                handle.is_paused()
+                    && !live.contains(&handle.id().to_string())
+                    && !open.contains(&handle.info_hash().as_string())
+                    && !self.is_prefetching_hash(&handle.info_hash().as_string())
+            })
+            .collect();
+        if !idle.is_empty() {
+            let _ = tokio::task::spawn_blocking(move || {
+                for handle in idle {
+                    if let Err(error) = handle.release_stream_window() {
+                        tracing::warn!(target: "session", %error, "could not release playback window");
+                    }
+                }
+            }).await;
+        }
         let sessions: Vec<Arc<PlaybackSession>> =
             self.sessions.lock().unwrap().values().cloned().collect();
         for session in sessions {
@@ -983,7 +1185,7 @@ impl SessionManager {
     }
 
     pub fn status(&self, session: &PlaybackSession) -> SessionStatus {
-        let (phase, failure, source, mode, duration, remuxer, audio_tracks, audio_index, video_fps, video_transcode, timeline) =
+        let (phase, failure, source, mode, duration, remuxer, audio_tracks, embedded_subtitles, audio_index, video_fps, video_transcode, timeline) =
             session.update(|inner| {
                 (
                     inner.phase,
@@ -993,6 +1195,7 @@ impl SessionManager {
                     inner.duration,
                     inner.remuxer.clone(),
                     inner.audio_tracks.clone(),
+                    inner.captions.as_ref().map(|captions| captions.tracks.clone()).unwrap_or_default(),
                     inner.audio_index,
                     inner.video_fps,
                     inner.video_transcode,
@@ -1027,6 +1230,7 @@ impl SessionManager {
             torrent,
             remux: remuxer.map(|remuxer| remuxer.status()),
             audio_tracks,
+            embedded_subtitles,
             audio_index,
             video_fps,
             video_transcode,
@@ -1039,6 +1243,16 @@ impl SessionManager {
         session: &Arc<PlaybackSession>,
         request: CreateSessionRequest,
     ) -> Result<(), Failure> {
+        // A preview can arrive while the title page is still resolving
+        // the very same magnet. Join just that lookup. A Play request
+        // never queues behind a background metadata lookup.
+        if request.skip_index {
+            if let Some(hash) = session.requested_hash {
+                if self.rqbit.get(TorrentIdOrHash::Hash(hash)).is_none() {
+                    let _resolved = self.media_lock(hash.as_string()).lock_owned().await;
+                }
+            }
+        }
         let source = self
             .resolve(
                 &request,
@@ -1047,7 +1261,7 @@ impl SessionManager {
                 &session.id,
             )
             .await?;
-        // Played for real now: back to normal download scheduling.
+        // The active session now owns a previously prefetched source.
         self.parked.lock().unwrap().remove(&source.torrent_id);
         let resolved = session.elapsed_ms();
         session.update(|inner| {
@@ -1186,6 +1400,13 @@ impl SessionManager {
             }
         };
 
+        let captions = index.filter(|index| !index.subtitle_tracks.is_empty() && !index.byte_map.is_empty())
+            .map(|index| Arc::new(CaptionIndex {
+                origin: index.timeline_origin(),
+                tracks: index.subtitle_tracks,
+                positions: index.byte_map,
+                scale: index.timestamp_scale,
+            }));
         let ready = session.elapsed_ms();
         let stats = source.handle.stats();
         let peers_at_ready = stats.live.as_ref().map(|live| live.snapshot.peer_stats.live).unwrap_or(0);
@@ -1198,6 +1419,7 @@ impl SessionManager {
             inner.mode = Some(mode);
             inner.duration = duration;
             inner.remuxer = remuxer.clone();
+            inner.captions = captions;
             inner.audio_tracks = probe.audio_tracks.clone();
             inner.audio_index = probe.audio_stream_index;
             inner.video_fps = probe.video_fps;
@@ -1236,13 +1458,7 @@ impl SessionManager {
         skip_index: bool,
     ) -> Result<(MediaProbe, Option<MkvIndex>, MediaTimings), Failure> {
         let key = format!("{}:{}", source.info_hash, source.file_index);
-        let lock = self
-            .media_locks
-            .lock()
-            .unwrap()
-            .entry(key.clone())
-            .or_default()
-            .clone();
+        let lock = self.media_lock(key.clone());
         let waited = Instant::now();
         let _probing = lock.lock().await;
         if let Some((probe, index)) = self.media_cache.lock().unwrap().get(&key).cloned() {
@@ -1495,9 +1711,9 @@ impl SessionManager {
             } else {
                 None
             },
-            // Whole-file storage: the file being watched is never evicted
-            // piecemeal underneath the player.
-            storage_factory: Some(FilesystemStorageFactory::default().boxed()),
+            // A live swarm is not permission to fill a movie or season pack.
+            // Read-ahead follows the actual probe, warm-up and player streams.
+            storage_factory: Some(FilesystemStorageFactory::for_streaming(PLAYBACK_WINDOW).boxed()),
             ..Default::default()
         };
 
@@ -1625,16 +1841,38 @@ impl SessionManager {
         })
     }
 
+    fn media_lock(&self, key: String) -> Arc<tokio::sync::Mutex<()>> {
+        self.media_locks
+            .lock()
+            .unwrap()
+            .entry(key)
+            .or_default()
+            .clone()
+    }
+
     /// Warms a source the viewer is likely to play next: metadata, file
     /// selection, probe and keyframe index (which pulls the header pieces
     /// onto disk). The torrent is then parked so the guess costs a few
     /// megabytes, not a whole file. A later session on the same source
     /// skips straight to ready. Fire-and-forget; duplicates are ignored.
     pub fn prefetch(self: &Arc<Self>, request: CreateSessionRequest) {
-        let key = Magnet::parse(&request.magnet)
+        let hash = Magnet::parse(&request.magnet)
             .ok()
-            .and_then(|magnet| magnet.as_id20())
-            .map(|hash| format!("{}:{}", hash.as_string(), request.file_index.map(|i| i as i64).unwrap_or(-1)))
+            .and_then(|magnet| magnet.as_id20());
+        let key = hash
+            .map(|hash| {
+                // Two episodes from one pack can both omit the file index.
+                let file = request
+                    .file_index
+                    .map(|i| i.to_string())
+                    .or_else(|| request.media_key.clone())
+                    .unwrap_or_default();
+                format!(
+                    "{}:{file}:{}",
+                    hash.as_string(),
+                    request.next_for_session.is_some()
+                )
+            })
             .unwrap_or_else(|| request.magnet.clone());
         {
             let mut prefetching = self.prefetching.lock().unwrap();
@@ -1643,23 +1881,52 @@ impl SessionManager {
             }
             prefetching.insert(key.clone(), None);
         }
+        // Register synchronously, before acknowledging the prefetch. A
+        // preview can then reuse the handle as soon as resolution finishes.
+        let resolving = hash.and_then(|id| self.media_lock(id.as_string()).try_lock_owned().ok());
         let manager = self.clone();
         tokio::spawn(async move {
             let started = Instant::now();
-            let result = manager.run_prefetch(&key, &request).await;
+            let result = manager.run_prefetch(&key, &request, resolving).await;
             match result {
                 Ok((source, duration)) => {
                     manager.remember_peers(&source);
                     let playing = manager.live_info_hashes().contains(&source.info_hash);
+                    let previous = request
+                        .next_for_session
+                        .as_deref()
+                        .and_then(|id| manager.get(id))
+                        .filter(|session| session.is_live());
                     if manager.file_wanted(&source.info_hash, source.file_index) {
                         // The prefetched file is the one being played (the
                         // title page warmed what Play then opened). Its
                         // session drives the download; a second stream over
                         // the opening only splits a slow swarm.
                         manager.prefetching.lock().unwrap().remove(&key);
-                    } else if playing {
-                        manager.warm_opening(&source, duration).await;
-                        manager.deselect_prefetched(&source).await;
+                    } else if playing || previous.is_some() {
+                        // Keep at most one next episode per live viewer. This
+                        // also covers releases split across separate torrents.
+                        if let Some(session) = &previous {
+                            session.update(|inner| {
+                                inner.next_torrent =
+                                    Some((source.torrent_id, Instant::now() + NEXT_EPISODE_GRACE));
+                            });
+                        }
+                        let end = duration.filter(|seconds| *seconds > PREFETCH_OPENING_SECONDS)
+                            .map(|seconds| ((source.file_len as f64 * PREFETCH_OPENING_SECONDS / seconds) as u64)
+                                .min(PREFETCH_OPENING_MAX_BYTES))
+                            .unwrap_or(PREFETCH_PREVIEW_WARM_BYTES);
+                        manager
+                            .warm_range(
+                                &source,
+                                0..end,
+                                PREFETCH_OPENING_TIMEOUT,
+                                previous.as_deref(),
+                            )
+                            .await;
+                        if playing {
+                            manager.deselect_prefetched(&source).await;
+                        }
                         manager.prefetching.lock().unwrap().remove(&key);
                     } else {
                         // Keep `prefetching` active while warming the opening
@@ -1675,8 +1942,14 @@ impl SessionManager {
                                 &source,
                                 range.unwrap_or(0..PREFETCH_PREVIEW_WARM_BYTES),
                                 Duration::from_secs(8),
+                                None,
                             )
                             .await;
+                        if let Some(position) =
+                            request.resume_seconds.filter(|seconds| *seconds > 0.0)
+                        {
+                            manager.keep_resume(&source, position).await;
+                        }
                         let deadline = Instant::now() + PREFETCH_PAUSE_GRACE;
                         manager
                             .warm_grace
@@ -1779,7 +2052,38 @@ impl SessionManager {
         None
     }
 
-    async fn warm_range(&self, source: &Source, range: std::ops::Range<u64>, timeout: Duration) {
+    /// Save just enough verified data around the playhead for a warm
+    /// restart. A missing piece is never a reason to block closing or to
+    /// start a download. Small files are already in regular storage.
+    async fn keep_resume(&self, source: &Source, seconds: f64) {
+        if source.file_len <= PLAYBACK_WINDOW {
+            return;
+        }
+        let key = format!("{}:{}", source.info_hash, source.file_index);
+        let map = self.byte_maps.lock().unwrap().get(&key).cloned();
+        let Some(map) = map else { return };
+        let Some(opening) = opening_bytes(&map, seconds) else { return };
+        let start = opening.start.saturating_sub(4 * 1024 * 1024);
+        let end = opening
+            .end
+            .saturating_add(8 * 1024 * 1024)
+            .min(source.file_len);
+        let handle = source.handle.clone();
+        let file = source.file_index;
+        if let Ok(Err(error)) = tokio::task::spawn_blocking(move || {
+            handle.persist_stream_range(file, start..end)
+        }).await {
+            tracing::debug!(target: "session", %error, "could not retain resume pieces");
+        }
+    }
+
+    async fn warm_range(
+        &self,
+        source: &Source,
+        range: std::ops::Range<u64>,
+        timeout: Duration,
+        previous: Option<&PlaybackSession>,
+    ) {
         let end = range.end.min(source.file_len);
         if end <= range.start {
             return;
@@ -1806,10 +2110,15 @@ impl SessionManager {
         };
         let abort = async {
             loop {
-                if self.file_wanted(&source.info_hash, source.file_index) {
+                if self.file_wanted(&source.info_hash, source.file_index)
+                    || previous.is_some_and(|session| !session.is_live() || session.remuxer().is_some_and(|remuxer| {
+                        let status = remuxer.status();
+                        status.ready_ahead_seconds < 5.0 && status.starved_seconds.is_some_and(|s| s > 3.0)
+                    }))
+                {
                     return;
                 }
-                tokio::time::sleep(Duration::from_millis(50)).await;
+                tokio::time::sleep(Duration::from_millis(200)).await;
             }
         };
         let outcome = tokio::time::timeout(timeout, async {
@@ -1842,53 +2151,11 @@ impl SessionManager {
         }
     }
 
-    /// Reads the first minutes of a prefetched file through rqbit's stream,
-    /// which makes rqbit fetch those pieces first. Only for a torrent that
-    /// is already playing (the next episode of the pack): its swarm is
-    /// live and the bytes are a sliver of the pack, while a parked guess
-    /// stays a few megabytes. Best effort; the bytes are discarded.
-    async fn warm_opening(&self, source: &Source, duration: Option<f64>) {
-        let Some(duration) = duration.filter(|seconds| *seconds > PREFETCH_OPENING_SECONDS) else {
-            return;
-        };
-        let share = PREFETCH_OPENING_SECONDS / duration;
-        let end = ((source.file_len as f64 * share) as u64).min(PREFETCH_OPENING_MAX_BYTES);
-        if end == 0 {
-            return;
-        }
-        let url = self.stream_url(source.torrent_id, source.file_index);
-        let started = Instant::now();
-        let read = async {
-            let mut response = self
-                .http
-                .get(&url)
-                .header(reqwest::header::RANGE, format!("bytes=0-{}", end - 1))
-                .send()
-                .await?
-                .error_for_status()?;
-            let mut bytes = 0u64;
-            while let Some(chunk) = response.chunk().await? {
-                bytes += chunk.len() as u64;
-            }
-            Ok::<u64, reqwest::Error>(bytes)
-        };
-        match tokio::time::timeout(PREFETCH_OPENING_TIMEOUT, read).await {
-            Ok(Ok(bytes)) => tracing::info!(
-                target: "session",
-                file = %source.file_name,
-                bytes,
-                warm_ms = started.elapsed().as_millis() as u64,
-                "prefetch warmed the opening"
-            ),
-            Ok(Err(error)) => tracing::info!(target: "session", file = %source.file_name, %error, "prefetch could not warm the opening"),
-            Err(_) => tracing::info!(target: "session", file = %source.file_name, "prefetch opening warm-up timed out"),
-        }
-    }
-
     async fn run_prefetch(
         self: &Arc<Self>,
         key: &str,
         request: &CreateSessionRequest,
+        resolving: Option<tokio::sync::OwnedMutexGuard<()>>,
     ) -> Result<(Source, Option<f64>), Failure> {
         let source = self
             .resolve(request, request.media_key.clone(), request.title.clone(), "prefetch")
@@ -1896,6 +2163,7 @@ impl SessionManager {
         if let Some(slot) = self.prefetching.lock().unwrap().get_mut(key) {
             *slot = Some(source.torrent_id);
         }
+        drop(resolving);
         tokio::time::timeout(INITIALIZE_TIMEOUT, source.handle.wait_until_initialized())
             .await
             .map_err(|_| Failure::new("metadata_timeout", "The torrent did not start in time."))?
@@ -2060,9 +2328,7 @@ fn choose_mode(probe: &MediaProbe, file_name: &str, hevc_capable: bool) -> Resul
 fn plan_for(index: Option<&MkvIndex>, duration: f64, opening: f64) -> (SegmentPlan, f64) {
     match index {
         Some(index) if index.keyframes.len() >= 2 => {
-            let first = index.keyframes[0];
-            // Sources cut from broadcasts can begin at a large timestamp.
-            let origin = if first > 0.5 { first } else { 0.0 };
+            let origin = index.timeline_origin();
             let keyframes: Vec<f64> = index.keyframes.iter().map(|time| time - origin).collect();
             (SegmentPlan::from_keyframes(&keyframes, duration - origin, opening), origin)
         }
@@ -2164,8 +2430,20 @@ mod tests {
     fn mp4_playing_its_second_audio_track_is_remuxed() {
         let mut dual = probe("h264", "aac", "mov,mp4,m4a,3gp,3g2,mj2");
         dual.audio_tracks = vec![
-            AudioTrack { index: 1, codec: Some("aac".into()), language: Some("de".into()), default: true },
-            AudioTrack { index: 2, codec: Some("aac".into()), language: Some("en".into()), default: false },
+            AudioTrack {
+                index: 1,
+                codec: Some("aac".into()),
+                language: Some("de".into()),
+                default: true,
+                auxiliary: false,
+            },
+            AudioTrack {
+                index: 2,
+                codec: Some("aac".into()),
+                language: Some("en".into()),
+                default: false,
+                auxiliary: false,
+            },
         ];
         let original = dual.clone().with_audio_language(Some("de"));
         assert_eq!(choose_mode(&original, "a.mp4", false).unwrap(), Mode::Direct);
@@ -2217,6 +2495,8 @@ mod tests {
             keyframes: vec![10.0, 16.0, 22.5, 30.0],
             byte_map: vec![],
             video_end: None,
+            subtitle_tracks: Vec::new(),
+            timestamp_scale: 0.001,
         };
         let (plan, origin) = plan_for(Some(&index), 110.0, 0.0);
         assert_eq!(origin, 10.0);
@@ -2243,6 +2523,7 @@ mod tests {
             title: None,
             file_index: Some(0),
             resume_seconds: None,
+            next_for_session: None,
             hevc: false,
             audio_language: None,
             transcode_video: false,

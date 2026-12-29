@@ -172,20 +172,15 @@ export function EpisodeStripHero({
   );
 }
 
-/** The full-size picture each episode swaps in, fetched ahead so stepping
- *  along the strip never waits on the network. Starts once the page is
- *  idle, nearest the picked episode first, a couple at a time. */
+/** Warm full-size pictures for nearby episodes when idle, two at a time. */
 function usePreloadedStills(episodes: Episode[], show: MediaDetails, activeIndex: number) {
   const keys = episodes.map((episode) => episode.stillPath ?? '').join('|');
-  const startRef = useRef(activeIndex);
-  startRef.current = activeIndex;
 
   useEffect(() => {
     if (!episodes.length) return;
-    const start = startRef.current;
-    const ordered = [...episodes.keys()]
-      .sort((a, b) => Math.abs(a - start) - Math.abs(b - start))
-      .map((index) => episodes[index].stillPath)
+    // Limit full-resolution decodes to neighbours of the selected episode.
+    const ordered = [-1, 1, -2, 2]
+      .map((delta) => episodes[activeIndex + delta]?.stillPath)
       .filter((path): path is string => Boolean(path))
       .map((path) => stillUrl(path, HERO_STILL));
     ordered.push(backdropUrl(show.backdropPath, 'w1280'));
@@ -212,12 +207,16 @@ function usePreloadedStills(episodes: Episode[], show: MediaDetails, activeIndex
       : window.setTimeout(pump, 300);
     return () => {
       cancelled = true;
+      for (const image of loading) {
+        image.onload = image.onerror = null;
+        image.removeAttribute('src');
+      }
       if (window.cancelIdleCallback) window.cancelIdleCallback(idle);
       else window.clearTimeout(idle);
     };
-    // `keys` stands in for the episode list; restart only when it changes.
+    // `keys` stands in for the still paths in the episode list.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [keys, show.backdropPath]);
+  }, [keys, show.backdropPath, activeIndex]);
 }
 
 /** The picked episode, in FeaturedHero's language: name as the kind, then

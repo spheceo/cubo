@@ -19,7 +19,7 @@ use crate::mkv_index::MkvIndex;
 use crate::transcode::MediaProbe;
 
 /// Raise this when the probe or the index starts to mean something else.
-const MEDIA_VERSION: u32 = 1;
+const MEDIA_VERSION: u32 = 2;
 /// Media files kept; each is a few dozen KB at most.
 const MAX_MEDIA_FILES: usize = 500;
 pub const MAX_PEERS: usize = 40;
@@ -164,6 +164,8 @@ mod tests {
             keyframes: vec![0.0, 4.171, 8.342],
             byte_map: vec![(0.0, 4096), (4.171, 3_000_000)],
             video_end: None,
+            subtitle_tracks: Vec::new(),
+            timestamp_scale: 0.001,
         };
         memory.save_media(HASH, 2, &probe(), Some(&index));
         let (loaded, loaded_index) = SourceMemory::new(dir.clone()).load_media(HASH, 2).unwrap();

@@ -289,7 +289,7 @@ impl<'a> FileOps<'a> {
                 buf[..to_read_in_file].fill(0);
             } else {
                 self.files
-                    .pread_exact(file_idx, absolute_offset, &mut buf[..to_read_in_file])
+                    .pread_exact_verified(file_idx, absolute_offset, &mut buf[..to_read_in_file])
                     .with_context(|| {
                         format!("error reading {file_idx} bytes, file_id: {to_read_in_file}")
                     })?;

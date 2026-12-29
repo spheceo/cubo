@@ -146,7 +146,7 @@ export function PlayerSettings({
         ? 'Auto-synced'
         : subtitleSyncState === 'failed'
           ? 'Auto-sync failed'
-          : 'Manual';
+          : active?.loadWindow ? 'Timed to this file' : 'Manual';
   const nudgeSubtitleOffset = (delta: number) => {
     onSubtitleOffsetChange?.(Math.round((subtitleOffset + delta) * 100) / 100);
   };
@@ -282,7 +282,7 @@ export function PlayerSettings({
             >
               Reset
             </button>
-            {onResyncSubtitles ? (
+            {onResyncSubtitles && active && !active.loadWindow ? (
               <button
                 type="button"
                 onClick={onResyncSubtitles}

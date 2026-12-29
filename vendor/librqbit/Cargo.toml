@@ -293,6 +293,9 @@ default-features = false
 [dependencies.thiserror]
 version = "2"
 
+[dependencies.tempfile]
+version = "3"
+
 [dependencies.tokio]
 version = "1"
 features = [
@@ -361,9 +364,6 @@ version = "2"
 
 [dev-dependencies.pollster]
 version = "1"
-
-[dev-dependencies.tempfile]
-version = "3"
 
 [dev-dependencies.tokio-test]
 version = "0.4"

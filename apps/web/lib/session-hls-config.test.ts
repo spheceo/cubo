@@ -28,9 +28,9 @@ const MB = 1024 * 1024;
 test('a 4K source buffers within the browser byte cap, a light one keeps the full goal', () => {
   // Paradise S01E01: 5.3 GB over 48 min, ~2 MB/s, with scenes at twice that.
   const uhd = sessionBufferSeconds(4 * MB);
-  assert.ok(uhd.forward * 4 * MB + uhd.back * 4 * MB < 150 * MB);
+  assert.ok((uhd.forward + uhd.back) * 4 * MB < 80 * MB);
   assert.ok(uhd.forward > 8, 'less than a segment ahead stalls at every segment');
-  assert.deepEqual(sessionBufferSeconds(0.25 * MB), { forward: 60, back: 90 });
+  assert.deepEqual(sessionBufferSeconds(0.25 * MB), { forward: 32, back: 24 });
 });
 
 /** Just what `fitBufferToBitrate` uses; real hls.js controllers would

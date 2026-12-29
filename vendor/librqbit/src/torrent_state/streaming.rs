@@ -22,8 +22,8 @@ use super::{ManagedTorrentHandle, TorrentMetadata};
 
 type StreamId = usize;
 
-// 32 mb lookahead by default.
-const PER_STREAM_BUF_DEFAULT: u64 = 32 * 1024 * 1024;
+// Keep a second window in flight while all peers finish the urgent one.
+const PER_STREAM_BUF_DEFAULT: u64 = 16 * 1024 * 1024;
 
 // The part of the lookahead that all peers fetch together, block by block and
 // in order, because a reader is waiting for it or will be soon. Never less than
@@ -70,7 +70,11 @@ impl StreamState {
         let end = (start + PER_STREAM_BUF_DEFAULT).min(self.file_abs_offset + self.file_len);
         let dpl = lengths.default_piece_length();
         let start_id = (start / dpl as u64).try_into().unwrap();
-        let end_id = end.div_ceil(dpl as u64).try_into().unwrap();
+        let end_id = if self.position >= self.file_len {
+            start_id
+        } else {
+            end.div_ceil(dpl as u64).try_into().unwrap()
+        };
         (start_id..end_id).filter_map(|i| lengths.validate_piece_index(i))
     }
 }
@@ -275,13 +279,11 @@ impl AsyncRead for FileStream {
         match read_result {
             Ok(()) => {}
             Err(error) if is_piece_not_available(&error) => {
-                self.streams.register_waker(self.stream_id, cx.waker().clone());
-                let _ = self.torrent.with_chunk_tracker_mut(|chunks| {
-                    chunks.invalidate_piece(current.id);
-                });
-                self.torrent.notify_new_pieces();
-                self.torrent.maybe_reconnect_needed_peers_for_file(self.file_id);
-                debug!(stream_id = self.stream_id, file_id = self.file_id, piece_id = %current.id, "piece was evicted during read; waiting for redownload");
+                // A slot was recycled between checking 'have' and pread.
+                // The scheduler already retired it under the tracker lock.
+                // Re-poll to register on the right generation: a replacement
+                // could even have completed during this read.
+                cx.waker().wake_by_ref();
                 return Poll::Pending;
             }
             Err(error) => return Poll::Ready(Err(std::io::Error::other(error.to_string()))),
@@ -341,6 +343,103 @@ impl Drop for FileStream {
 }
 
 impl ManagedTorrent {
+    /// Read only locally verified bytes up to the next piece boundary.
+    /// A miss never activates a stream, wakes peers or changes priorities.
+    /// Call on a blocking worker. A recycled slot is a miss as well.
+    pub fn read_verified(
+        &self,
+        file_id: usize,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> anyhow::Result<usize> {
+        let metadata = self.metadata.load_full().context("no metadata")?;
+        let file = metadata.file_infos.get(file_id).context("invalid file")?;
+        if offset >= file.len || buf.is_empty() {
+            return Ok(0);
+        }
+        let piece = metadata
+            .lengths()
+            .compute_current_piece(offset, file.offset_in_torrent)
+            .context("invalid offset")?;
+        if !self.with_chunk_tracker(|ct| ct.get_have_pieces().as_slice()[piece.id.get_usize()])? {
+            return Ok(0);
+        }
+        let len = (buf.len() as u64).min(file.len - offset).min(u64::from(piece.piece_remaining)) as usize;
+        self.with_storage_and_file(file_id, |files, _| {
+            match files.pread_exact_verified(file_id, offset, &mut buf[..len]) {
+                Ok(()) => Ok(len),
+                Err(error) if is_piece_not_available(&error) => Ok(0),
+                Err(error) => Err(error),
+            }
+        }, &metadata)?
+    }
+
+    /// Save the verified part of a resume window. This performs disk I/O
+    /// and must be called from a blocking worker. Never fetch missing data.
+    pub fn persist_stream_range(
+        &self,
+        file_id: usize,
+        range: std::ops::Range<u64>,
+    ) -> anyhow::Result<()> {
+        let metadata = self.metadata.load_full().context("no metadata")?;
+        let file = metadata.file_infos.get(file_id).context("invalid file")?;
+        let end = range.end.min(file.len);
+        if range.start >= end {
+            return Ok(());
+        }
+        let lengths = metadata.lengths();
+        let len = u64::from(lengths.default_piece_length());
+        let mut saved = false;
+        for id in (file.offset_in_torrent + range.start) / len
+            ..(file.offset_in_torrent + end).div_ceil(len)
+        {
+            let piece = lengths
+                .validate_piece_index(id.try_into()?)
+                .context("invalid piece")?;
+            if self.with_storage_and_file(
+                file_id,
+                |files, _| files.persist_piece(file_id, piece),
+                &metadata,
+            )?? {
+                self.with_chunk_tracker_mut(|chunks| {
+                    chunks
+                        .get_have_pieces_mut()
+                        .set_temporary(piece.get_usize(), false);
+                })?;
+                saved = true;
+            }
+        }
+        if saved {
+            self.with_chunk_tracker_mut(|chunks| chunks.get_have_pieces_mut().flush(true))??;
+        }
+        Ok(())
+    }
+
+    pub fn stream_window_metadata(&self) -> Option<std::fs::Metadata> {
+        self.with_state(|state| match state {
+            crate::ManagedTorrentState::Paused(p) => p.files.window_metadata(),
+            crate::ManagedTorrentState::Live(l) => l.files.window_metadata(),
+            _ => None,
+        })
+    }
+
+    /// No active reader can see this transition. Durable source files and
+    /// the on-disk piece record need no edits when a window goes away.
+    pub fn release_stream_window(&self) -> anyhow::Result<()> {
+        self.with_state_mut(|state| {
+            if let crate::ManagedTorrentState::Paused(paused) = state {
+                if paused.streams.is_empty() {
+                    for piece in paused.files.clear_window()? {
+                        paused
+                            .chunk_tracker
+                            .forget_verified(piece, &paused.metadata.file_infos);
+                    }
+                }
+            }
+            Ok(())
+        })
+    }
+
     fn with_storage_and_file<F, R>(
         &self,
         file_id: usize,
@@ -439,6 +538,14 @@ impl ManagedTorrent {
 }
 
 impl FileStream {
+    /// Bounds read-ahead for a short HTTP range. The stream's reported file
+    /// length is unchanged (the response still needs the full Content-Range).
+    pub(crate) fn set_read_limit(&self, end: u64) {
+        if let Some(mut reader) = self.streams.streams.get_mut(&self.stream_id) {
+            reader.file_len = end.min(self.file_len);
+        }
+    }
+
     pub fn position(&self) -> u64 {
         self.position
     }

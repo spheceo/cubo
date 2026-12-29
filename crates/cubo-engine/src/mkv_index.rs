@@ -10,6 +10,9 @@
 
 use std::future::Future;
 
+pub mod subtitles;
+use subtitles::TextTrack;
+
 const EBML_HEADER: u32 = 0x1A45_DFA3;
 const SEGMENT: u32 = 0x1853_8067;
 const SEEK_HEAD: u32 = 0x114D_9B74;
@@ -69,6 +72,20 @@ pub struct MkvIndex {
     /// a playlist longer than the picture leaves the player waiting forever
     /// at the end.
     pub video_end: Option<f64>,
+    pub subtitle_tracks: Vec<TextTrack>,
+    pub timestamp_scale: f64,
+}
+
+impl MkvIndex {
+    /// Broadcast cuts can begin at a large timestamp. Keep captions and
+    /// the HLS segment plan on the same zero-based timeline.
+    pub fn timeline_origin(&self) -> f64 {
+        if self.keyframes.len() >= 2 && self.keyframes[0] > 0.5 {
+            self.keyframes[0]
+        } else {
+            0.0
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -193,6 +210,7 @@ struct Metadata {
     video_track: Option<u64>,
     video_codec_id: Option<String>,
     video_frame_ns: Option<u64>,
+    subtitle_tracks: Vec<TextTrack>,
     cues_position: Option<u64>,
     extra_seek_heads: Vec<u64>,
 }
@@ -260,6 +278,10 @@ impl Metadata {
                 self.video_track = number;
                 self.video_codec_id = codec;
                 self.video_frame_ns = frame_ns;
+            } else if kind == Some(17) && self.subtitle_tracks.len() < 48 {
+                if let Some(track) = TextTrack::parse(entry, number, codec.as_deref()) {
+                    self.subtitle_tracks.push(track);
+                }
             }
         }
         Ok(())
@@ -536,7 +558,12 @@ async fn read_index_inner<S: ByteSource>(source: &S, scan_tail: bool) -> Result<
             }
         }
     }
+    metadata
+        .subtitle_tracks
+        .sort_by_key(|track| track.hearing_impaired);
     Ok(MkvIndex {
+        subtitle_tracks: metadata.subtitle_tracks,
+        timestamp_scale: scale,
         duration_seconds,
         video_codec_id: metadata.video_codec_id,
         keyframes,
@@ -689,6 +716,107 @@ mod tests {
         assert!((scanned - 4.04).abs() < 1e-9, "{scanned}");
     }
 
+    #[test]
+    fn only_supported_dialogue_tracks_are_offered() {
+        for omitted in [
+            uint(0x55AA, 1),
+            uint(0x55AF, 1),
+            uint(0xB9, 0),
+            element(0x536E, b"Signs & Songs"),
+            element(0x536E, b"English Forced"),
+            element(0x6D80, b""),
+            element(0x536E, b"Director Commentary"),
+        ] {
+            assert!(TextTrack::parse(&omitted, Some(1), Some("S_TEXT/UTF8")).is_none());
+        }
+        assert!(TextTrack::parse(&[], Some(1), Some("S_HDMV/PGS")).is_none());
+        let entry = [
+            element(0x22_B59C, b"eng"),
+            element(0x22_B59D, b"de-DE"),
+            element(0x536E, b"SDH"),
+        ]
+        .concat();
+        let track = TextTrack::parse(&entry, Some(1), Some("S_TEXT/ASS")).unwrap();
+        assert_eq!(track.language, "de");
+        assert!(track.hearing_impaired);
+    }
+
+    #[test]
+    fn captions_do_not_claim_continuous_coverage_across_a_hole() {
+        let track = TextTrack::parse(&[], Some(2), Some("S_TEXT/UTF8")).unwrap();
+        let cluster = |time, line: &[u8]| {
+            let block = element(BLOCK, &[&[0x82, 0, 0, 0][..], line].concat());
+            let group = element(BLOCK_GROUP, &[block, uint(0x9B, 2_000)].concat());
+            element(CLUSTER, &[uint(CLUSTER_TIMESTAMP, time), group].concat())
+        };
+        let before = cluster(0, b"Before");
+        let after = cluster(10_000, b"After");
+        let index = subtitles::CaptionIndex {
+            origin: 0.0,
+            positions: vec![(0.0, 0), (10.0, 256)],
+            tracks: vec![track],
+            scale: 0.001,
+        };
+        let read = |at| index.window(&index.tracks[0], at, 256 + after.len() as u64, |offset, buf| {
+            let page = if offset >= 256 {
+                &after[offset as usize - 256..]
+            } else {
+                before.get(offset as usize..).unwrap_or_default()
+            };
+            buf[..page.len()].copy_from_slice(page);
+            page.len()
+        });
+        let first = read(0.0);
+        assert_eq!(first.end_seconds, Some(0.0));
+        assert_eq!(first.cues.len(), 1);
+        assert_eq!(first.cues[0].text, "Before");
+        let later = read(10.0);
+        assert_eq!(later.start_seconds, Some(10.0));
+        assert_eq!(later.cues.len(), 1);
+        assert_eq!(later.cues[0].text, "After");
+    }
+
+    #[test]
+    fn captions_recover_at_the_next_verified_cluster_after_a_seek() {
+        let track = TextTrack::parse(&[], Some(2), Some("S_TEXT/UTF8")).unwrap();
+        let group = element(
+            BLOCK_GROUP,
+            &[
+                element(BLOCK, &[&[0x82, 0xff, 0x9c, 0][..], b"Line"].concat()),
+                uint(0x9B, 1_000),
+            ]
+            .concat(),
+        );
+        let bytes = [
+            vec![0; 64],
+            element(CLUSTER, &[uint(CLUSTER_TIMESTAMP, 60_000), group].concat()),
+        ]
+        .concat();
+        let index = subtitles::CaptionIndex {
+            origin: 48.0,
+            positions: vec![(48.0, 0), (60.0, 64)],
+            tracks: vec![track],
+            scale: 0.001,
+        };
+        let window = index.window(&index.tracks[0], 12.0, bytes.len() as u64, |offset, buf| {
+            if offset < 64 {
+                return 0;
+            }
+            // Force the EBML headers, flags and text to span verified pieces.
+            let page = &bytes[offset as usize..];
+            let n = page.len().min(3);
+            buf[..n].copy_from_slice(&page[..n]);
+            n
+        });
+        assert_eq!(window.cues.len(), 1);
+        assert!((window.cues[0].start - 11.9).abs() < 1e-6);
+        assert!((window.cues[0].end - 12.9).abs() < 1e-6);
+        assert!(index
+            .window(&index.tracks[0], 12.0, bytes.len() as u64, |_, _| 0)
+            .cues
+            .is_empty());
+    }
+
     #[tokio::test]
     async fn rejects_non_matroska() {
         let bytes = vec![0u8; 64];
@@ -730,10 +858,38 @@ mod tests {
     #[tokio::test]
     #[ignore = "needs CUBO_MKV_FIXTURE"]
     async fn mkv_fixture_index() {
-        let path = std::env::var("CUBO_MKV_FIXTURE").expect("CUBO_MKV_FIXTURE");
-        let bytes = std::fs::read(path).unwrap();
-        let index = read_index(&SliceSource(&bytes)).await.unwrap();
-        eprintln!("{index:?}");
+        use std::io::{Read, Seek, SeekFrom};
+        let path =
+            std::path::PathBuf::from(std::env::var("CUBO_MKV_FIXTURE").expect("CUBO_MKV_FIXTURE"));
+        let mut file = std::fs::File::open(&path).unwrap();
+        let len = file.metadata().unwrap().len();
+        let index = read_index(&FileSource(path, len)).await.unwrap();
+        eprintln!(
+            "keyframes={} tracks={}",
+            index.keyframes.len(),
+            index.subtitle_tracks.len()
+        );
+        if let Ok(positions) = std::env::var("CUBO_SUBTITLE_POSITIONS") {
+            let captions = subtitles::CaptionIndex {
+                origin: index.timeline_origin(),
+                positions: index.byte_map,
+                tracks: index.subtitle_tracks,
+                scale: index.timestamp_scale,
+            };
+            for position in positions.split(',').map(|s| s.parse::<f64>().unwrap()) {
+                for track in &captions.tracks {
+                    let window = captions.window(track, position, len, |offset, buf| {
+                        file.seek(SeekFrom::Start(offset)).unwrap();
+                        file.read(buf).unwrap()
+                    });
+                    let times: Vec<_> = window.cues.iter().map(|c| (c.start, c.end)).collect();
+                    eprintln!(
+                        "timing {} {} {} {times:?}",
+                        track.number, track.language, position
+                    );
+                }
+            }
+        }
         assert!(!index.keyframes.is_empty());
     }
 }

@@ -269,6 +269,27 @@ impl ChunkTracker {
         }
     }
 
+    /// Reverse the per-file counters as well as the torrent counters. A
+    /// delayed eviction notification for an already missing piece is inert.
+    pub(crate) fn forget_verified(&mut self, index: ValidPieceIndex, files: &FileInfos) -> u64 {
+        if !self.is_piece_have(index) {
+            return 0;
+        }
+        self.invalidate_piece(index);
+        self.have.set_temporary(index.get_usize(), false);
+        for (bytes, file) in self.per_file_bytes.iter_mut().zip(files.iter()) {
+            if file.piece_range.contains(&index.get()) {
+                let len = self.lengths.size_of_piece_in_file(
+                    index.get(),
+                    file.offset_in_torrent,
+                    file.len,
+                );
+                *bytes = bytes.saturating_sub(len);
+            }
+        }
+        u64::from(self.lengths.piece_length(index))
+    }
+
     /// Evict a completed piece from an external bounded storage backend.
     /// Unlike mark_piece_broken_if_not_have this deliberately clears `have`
     /// and keeps the progress counters consistent.

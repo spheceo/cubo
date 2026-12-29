@@ -84,6 +84,9 @@ export const streamQueries = {
       queryKey: ['streams', mediaType, imdbId, season ?? null, episode ?? null],
       queryFn: () => catalog.streams.get(mediaType, imdbId, season, episode),
       staleTime: 2 * 60 * 1000,
+      // Keep a forthcoming episode through the handoff, not every large
+      // source list browsed in the last half-hour.
+      gcTime: 5 * 60 * 1000,
     }),
   subtitles: (
     mediaType: MediaType,
@@ -106,6 +109,7 @@ export const streamQueries = {
       // machine-matches the exact release and replaces badly-synced tracks.
       queryFn: () => catalog.subtitles.get(mediaType, imdbId, season, episode, release),
       staleTime: 30 * 60 * 1000,
+      gcTime: 5 * 60 * 1000,
     }),
 };
 

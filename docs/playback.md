@@ -19,9 +19,10 @@ without a strong reason and maintainer approval.
    mapped to fixed VOD segments (`mkv_index.rs`, `segment_plan.rs`,
    `remuxer.rs`). Every segment URL always names the same movie interval, so
    seeks and old playlist polls cannot splice different remux jobs together.
-   The plan is made once per session. The two segments where the session
-   opens aim for 2 s and 4 s instead of the usual 6 s: the first frame waits
-   for one whole segment. A seek does not change the plan.
+   The plan is made once per session. The four segments at the opening
+   target 2, 4, 4 and 4 seconds, then 6 seconds as keyframes allow. This
+   gives the decoder a first frame quickly and keeps the second and third
+   appends within reach on a slow connection. Seeking never changes the plan.
 4. **Core owns the live file.** Sessions keep the torrent and selected file
    alive, pace conversion from heartbeats, and protect it from cache eviction.
    Closed sessions and failed race candidates release that protection.
@@ -30,10 +31,10 @@ without a strong reason and maintainer approval.
    share probes. Do not re-resolve known magnets from the swarm or serialize
    probe work behind buffer waits.
 6. **Resume and fallback.** Intentional seeks persist before async work.
-   `raceSessions` gives the top source a head start, launches backups when it
-   is not downloading, plays the first ready one, and closes the rest. A
-   failed active source advances down the ranked list at the last position;
-   healthy sessions recover on the same source.
+   `raceSessions` chooses the first ready source subject to the quality
+   and audio rules below, then closes the rest. If the active source
+   fails, continue at the last position. Recover healthy sessions on
+   the same source.
 7. **Cache deletion.** See [storage.md](storage.md).
 8. **Downloaded bar.** Core maps verified pieces to movie time using the
    MP4/MKV index. The player draws the contiguous watchable span from the
@@ -45,10 +46,17 @@ re-encodes it; the player decodes on the viewing Mac.
 
 ## Starting a session
 
-- Session starts race sources (`raceSessions` in `watch-screen.tsx`): the
-  top pick runs alone for a few seconds, backups join while nothing is
-  visibly downloading, the first ready plays and the rest are closed. Never
-  go back to one-at-a-time attempts behind Core's resolve timeout.
+- The watch route starts the player import and the details and season
+  queries together. Core discovery shares concurrent probes. Refresh the
+  library and update check only when the connection changes.
+- On a fresh automatic selection, `raceSessions` starts two candidates
+  together. A remembered release can start alone while discovery runs.
+  Backups join at two-second intervals when nothing is downloading well.
+  Close the losers as soon as the quality and audio rules allow a winner.
+- Check a live session on return to a visible tab or a restored page.
+  Collapse simultaneous player errors and heartbeat failures into one
+  recovery at the last position. A paused viewer must press Play before a
+  lost session is restarted. Refresh the connection if Core restarted.
 - A ready source in a worse quality tier (`qualityRank`) than a racer
   still running is held, not played: up to 8 s, or 20 s while the
   better one is visibly downloading. No backups launch meanwhile. It
@@ -61,15 +69,19 @@ re-encodes it; the player decodes on the viewing Mac.
   (`<data>/torrent-meta/<hash>.torrent`) is added from disk. rqbit resolves
   magnet metadata from peers *before* checking what it manages, so passing
   a magnet for a known torrent can hang on a fully downloaded file.
-- `POST /v1/prefetch` warms the next episode (last 12 minutes of the
-  current one) and the title page's play target: metadata, header, probe.
-  Info-page prefetches warm the first seconds of video where playback will
-  open (aborting immediately if playback opens that file) and stay live for
-  a 20 s grace window (`warm_grace`) before pausing so clicking Play reuses
-  live peers and buffered opening pieces. Where playback opens is the
-  `resumeSeconds` the web app sends, worked out exactly as the watch screen
-  does (`lib/playhead.ts`); keep the two the same, or the warm-up fetches
-  the wrong part of the file. Cold magnet resolution asks the swarm and a
+- `POST /v1/prefetch` on the title page warms metadata, probe and an
+  8 MiB opening, or a range at the resume keyframe (up to 24 MiB). Use
+  the same `resumeSeconds` calculation as Play (`lib/playhead.ts`). Stop
+  warming if Play takes over. Keep peers available for 20 seconds.
+- In the final three minutes before the credits, preview transition or
+  episode end, a playing, unbuffered viewer can warm the next episode.
+  `nextForSession` names the current session. A separate torrent and a
+  second file in a playing pack both get up to the first three minutes,
+  capped at 96 MiB, or 8 MiB for short or unknown durations. This covers
+  recap seeks where possible. The current session protects the next torrent
+  for up to five minutes and leaves at least 15 seconds for the handoff
+  when closed. Drop the extra file selection in a playing pack when done.
+- Cold magnet resolution asks the swarm and a
   verified HTTPS `.torrent` metadata cache (`itorrents.org`, SHA-1 infohash
   verified) at the same time, never one after the other, keeping any peers
   found meanwhile, and uses a tighter initial `ffprobe` budget (`1M` / `2M`,
@@ -77,18 +89,12 @@ re-encodes it; the player decodes on the viewing Mac.
   skips the 24 MiB tail cluster scan whenever video `Cues` already reach
   within 20 s of container duration (only scanning short-video/long-audio
   releases).
-  A torrent that is playing (the next episode of the same season pack)
-  cannot be parked, so the prefetched file is dropped from its selection
-  instead — after its first three minutes (at most 192 MiB) are read onto
-  disk. The player skips the recap on entry, often 60–110 s in, and that
-  seek landed on pieces nobody had fetched: auto-next stalled 6–54 s on
-  three of five Wayward Pines episodes (2026-10-19).
 - What a source turned out to be is remembered across restarts next to its
   saved metadata (`source_memory.rs`): the ffprobe result and the keyframe
   index (a torrent's contents never change), and the peers that delivered,
   which are dialled before trackers and the DHT answer. A title on disk
   starts after a restart without probing and without the swarm.
-- A closed session pauses its torrent only after a grace period with no
+- A closed session pauses its torrent after 15 seconds with no
   live session on it: recovery and audio switches open a replacement on
   the same torrent, and an immediate pause drops every peer. A session
   still resolving counts as live on the torrent its magnet names, and so
@@ -116,9 +122,11 @@ re-encodes it; the player decodes on the viewing Mac.
 - Each peer gets as many requests as its own measured speed needs, not a
   fixed 2 MiB: a long queue at a slow peer is what a seek or a late block
   then waits behind.
-- After those, pieces ahead of an open stream come before pieces behind it.
-  A title resumed half-way fetches its second half before the part already
-  watched.
+- Cubo's session storage asks for approximately 16 MiB per open reader,
+  including the urgent portion. Round to piece boundaries and stop at
+  the file end. When readers stop, peers can stay connected without
+  fetching the rest of the file. See [storage.md](storage.md) for how
+  the verified pieces are retained and reclaimed.
 - A piece several peers contributed to that fails its hash blames none of
   them at once: each then downloads pieces alone until one checks out, and
   the bad one is found that way.
@@ -151,15 +159,20 @@ re-encodes it; the player decodes on the viewing Mac.
 
 ## Player buffer
 
-hls.js budgets its buffer in seconds, but browsers cap a SourceBuffer in
-bytes (Chrome: 150 MB of video). At 4K bitrates a fixed 60 s ahead plus
-90 s behind overflows the cap. Each refused append makes hls.js halve its
-buffer goal, and it never raises it again. After a few, it buffers ~4 s
-and the loader flashes at every segment of a fully downloaded file. So
-`fitBufferToBitrate` (`lib/session-hls-config.ts`) sizes the goals from
-the measured byte rate of recent fragments (90 MB ahead, 30 MB behind). A
-refused append shrinks that byte budget instead, and the goal never drops
-below 12 s ahead. Don't go back to fixed second-based goals.
+Core pipes fragmented MP4 payloads into temporary segment files in 64 KiB
+chunks and publishes completed files atomically. Box metadata is bounded
+separately. Conversion pauses at 96 seconds or 112 MiB ahead. Keep a target
+of 90 seconds behind and 224 MiB overall per remux, allowing for whole
+segments and the immediate request and its successors. A pending segment
+read takes precedence over a trailing heartbeat, including during seeks.
+Releasing a cancelled request must also release its pin.
+
+The browser requests session media with no persistent HTTP caching.
+`fitBufferToBitrate` in `lib/session-hls-config.ts` uses the peak rate of
+recent fragments to size the hls.js goals. Target up to 32 seconds ahead
+and 24 seconds behind, budgeting 56 MiB and 16 MiB respectively. Allow at
+least 12 and 5 seconds. Discard disconnected forward ranges after rewinds.
+A refused append shrinks the byte budget to cope with decoder limits.
 
 ## Decode failures and re-encoding
 
@@ -203,19 +216,43 @@ only the watchable span from the playhead to the first missing piece
 
 ## Previews
 
-`AutoPreview` prefers Core's `POST /v1/preview` clip builder, which races
-the top 2 high-seeder sources (including H.264 MKVs via
-`rankFastPreviewStreams`) with `skip_index: true` so preview sessions do
-not spend seconds scanning MKV Cues, cuts a 20 s `+faststart` MP4 at the
-daily early scene (`90–300 s`), and caches clips on disk
-(`preview-clips/`, LRU capped at 24 files / 160 MiB) so revisits and
-homepage heroes play immediately from `0:00` with no cold seek. The
-Homepage hero and hovered title cards (`Link`, 450 ms hover pause) warm
-clips proactively with `background: true`, which returns `204` whenever
-full playback is active or another preview is already building. Older
-Cores fall back to racing the top 2 direct-play sources with
-`previewStart`. Do not restore a random seek halfway through a cold
-torrent or make a loader animation delay media attachment.
+`AutoPreview` runs while at least 10% visible in a visible document with
+motion enabled. Leaving the viewport releases the media element and
+cancels work without another consumer. A 450 ms card hover may warm a
+clip. Allow 350 ms for that request to transfer to a visible hero.
+Use the [Intersection Observer API](https://developer.mozilla.org/en-US/docs/Web/API/Intersection_Observer_API)
+for visibility and [load()](https://developer.mozilla.org/en-US/docs/Web/API/HTMLMediaElement/load)
+after removing the video source to release the previous resource.
+
+Ask `POST /v1/preview` with an empty `sources` array first. A hit skips
+discovery. A miss returns 204 without starting a session. Then race the
+top two high-seeder candidates, including H.264 MKVs, with `skip_index`.
+If the title page is already resolving the same magnet, the preview
+waits for that handle before attempting a second lookup. Release this
+wait before the probe and opening warm-up. Play bypasses the wait.
+Core builds a 20-second fast-start MP4 from the daily scene (90–300 s)
+and keeps up to eight clips or 64 MiB. Background builds yield to active
+playback and other builds. Older Cores can fall back to two direct-play
+sources and `previewStart`.
+
+## Caption timing
+
+The authenticated `GET /v1/sessions/{id}/subtitles/{track}` accepts
+`positionSeconds`. Core indexes embedded Matroska text tracks and reads
+verified pieces only, looking back about 12 seconds and ahead 30 seconds.
+A gap in the data ends continuous coverage. The player retries as data
+arrives and cancels stale reads on seek. See the Matroska
+[subtitle mappings](https://www.matroska.org/technical/subtitles.html)
+and [element definitions](https://www.matroska.org/technical/elements.html).
+Text uses the file timeline and needs no speech alignment.
+
+External tracks use release hints and FPS information. The authenticated
+`POST /v1/sessions/{id}/subtitle-sync` compares candidates to buffered
+audio from the selected track using voice detection and cross-correlation.
+Require at least 24 seconds and five cues. Shifts beyond two seconds need
+at least a minute of audio and agreement within 400 ms on both halves.
+Avoid persisting unconfirmed estimates. The [player rules](player-and-library.md)
+cover preferences, fallback and manual correction.
 
 ## What tests do and don't prove
 
@@ -228,17 +265,6 @@ against a local swarm with a virtual player (see `soak_tests.rs`).
 on a simulated swarm. `just bench-source-race` also measures competing
 sources and the effects of Home prefetch. Both stop before browser decode.
 
-## Open work
-
-- **Subtitle timing:** OpenSubtitles release hints (`videoHash`,
-  `videoSize`, `filename`) are now translated into the Stremio path segment
-  by both Core (`catalog.rs`) and Vercel (`apps/web/api/subtitles.ts`),
-  Core reports `videoFps` for FPS-aware ranking and rescaling, and
-  `POST /v1/sessions/{id}/subtitle-sync` aligns top candidate subtitle
-  tracks against already-buffered local audio (`subtitle_sync.rs`,
-  pure-Rust VAD + FFT cross-correlation, zero extra torrent reads).
-  Remaining validation: test audio-sync accuracy across noisy action/music
-  scenes and consider embedded MKV/MP4 text subtitle extraction as a
-  follow-up. Both audio extractors currently use the first audio track.
-  Check the selected track, confirm large shifts against a second audio
-  window and revisit cached offsets. One 11.9 s sample produced a −107.68 s shift.
+See [playback measurements](playback-measurements.md) for the design
+tradeoffs, measured local costs and limitations. `just soak-window` checks
+that a long read, concurrent rewinds and a pause preserve byte integrity.

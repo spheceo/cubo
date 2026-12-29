@@ -1,7 +1,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import type { Episode, SeasonSummary } from '@cubo/core';
-import { resolveNextEpisode } from './next-episode';
+import { reachedEpisodeEnd, resolveNextEpisode } from './next-episode';
+
+test('an unmarked episode can end with rounded timestamps but not truncated media', () => {
+  assert.equal(reachedEpisodeEnd(119.7, 120), true);
+  assert.equal(reachedEpisodeEnd(120.2, 120), true);
+  assert.equal(reachedEpisodeEnd(0, 0), false);
+  assert.equal(reachedEpisodeEnd(0, 1), false);
+  assert.equal(reachedEpisodeEnd(600, 660), false);
+  assert.equal(reachedEpisodeEnd(600, Number.NaN), false);
+});
 
 function episode(seasonNumber: number, episodeNumber: number, airDate = '2020-01-01'): Episode {
   return {

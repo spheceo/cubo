@@ -76,6 +76,7 @@ urlencoding.workspace = true
 byteorder.workspace = true
 bitvec.workspace = true
 parking_lot.workspace = true
+tempfile.workspace = true
 tracing.workspace = true
 size_format.workspace = true
 rand.workspace = true
@@ -120,7 +121,6 @@ anyhow.workspace = true
 [dev-dependencies]
 tracing-subscriber = { workspace = true, features = ["fmt", "std"] }
 tokio-test.workspace = true
-tempfile.workspace = true
 pollster.workspace = true
 
 [[example]]

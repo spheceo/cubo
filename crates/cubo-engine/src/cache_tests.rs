@@ -245,9 +245,14 @@ async fn clear_removes_downloads_and_piece_records_before_forgetting_entries() {
     let root = temp_dir("clear-all");
     let (state, server) = fixture_state(&root, false).await;
     let downloads = state.current_download_dir().await;
-    assert!(cache_size(downloads.clone()).await.unwrap() > 0);
+    assert!(
+        cache_size(&state.sessions, downloads.clone())
+            .await
+            .unwrap()
+            > 0
+    );
     empty_cache(&state, &downloads).await.unwrap();
-    assert_eq!(cache_size(downloads).await.unwrap(), 0);
+    assert_eq!(cache_size(&state.sessions, downloads).await.unwrap(), 0);
     assert!(state.store.cache_snapshot().await.cache_entries.is_empty());
     assert!(!root.join("piece-state").exists());
     assert!(root.join("state.json").exists());
@@ -306,7 +311,50 @@ async fn eviction_removes_entries_rqbit_forgot_before_the_title_just_watched() {
     fs::remove_dir_all(root).unwrap();
 }
 
-/// Twelve hours after it was finished, a title shrinks to its opening and its
+#[cfg(unix)]
+#[tokio::test]
+async fn eviction_respects_other_readers_and_blocks_a_reopen_until_cleanup() {
+    let root = temp_dir("evict-in-use");
+    let (state, server) = fixture_state(&root, false).await;
+    let hash = "1234567890123456789012345678901234567890";
+    let saved = root.join("torrent-meta").join(format!("{hash}.torrent"));
+    fs::create_dir_all(saved.parent().unwrap()).unwrap();
+    fs::write(&saved, b"metadata").unwrap();
+    let file = state.current_download_dir().await.join("watched.mkv");
+    fs::write(&file, vec![1u8; 256 * 1024]).unwrap();
+    state
+        .store
+        .touch_cache(
+            None,
+            hash.into(),
+            None,
+            None,
+            vec![file.to_string_lossy().into_owned()],
+        )
+        .await
+        .unwrap();
+    state.store.set_cache_limit_unclamped(128 * 1024).await;
+
+    let other = fs::File::open(&saved).unwrap();
+    other.lock_shared().unwrap();
+    enforce_cache_limit(&state).await.unwrap();
+    assert!(file.exists(), "eviction ignored another Core's claim");
+    drop(other);
+
+    let guard = state.sessions.reserve_eviction(hash).await.unwrap();
+    assert!(!guard.needs_rqbit_delete, "the source was already detached");
+    let reopening = fs::File::open(&saved).unwrap();
+    assert!(reopening.try_lock_shared().is_err());
+    drop(guard);
+    reopening.try_lock_shared().unwrap();
+    drop(reopening);
+    enforce_cache_limit(&state).await.unwrap();
+    assert!(!file.exists());
+    server.abort();
+    fs::remove_dir_all(root).unwrap();
+}
+
+/// Ten minutes after it was finished, a title shrinks to its opening and its
 /// end; not sooner, and not while another Core on this data folder has it.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[tokio::test]
@@ -347,25 +395,29 @@ async fn a_settled_title_shrinks_unless_another_core_uses_it() {
         )
         .await
         .unwrap();
-    let hours_later = |hours: u64| store::now_millis() + hours * 60 * 60 * 1000;
+    let minutes_later = |minutes: u64| store::now_millis() + minutes * 60 * 1000;
 
-    trim_settled(&state, hours_later(11)).await;
+    trim_settled(&state, minutes_later(9)).await;
     assert_eq!(fs::read(&record).unwrap(), [0xff; 5], "too soon");
 
     let other_core = fs::File::open(&saved).unwrap();
     other_core.lock_shared().unwrap();
-    trim_settled(&state, hours_later(13)).await;
+    trim_settled(&state, minutes_later(11)).await;
     assert_eq!(fs::read(&record).unwrap(), [0xff; 5], "in use elsewhere");
+    other_core.unlock().unwrap();
     drop(other_core);
 
     // An older Core does not mark what it uses; one running is enough.
     let older_core = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     state.other_core = Some(older_core.local_addr().unwrap().port());
-    trim_settled(&state, hours_later(13)).await;
+    trim_settled(&state, minutes_later(11)).await;
     assert_eq!(fs::read(&record).unwrap(), [0xff; 5], "another Core is running");
     drop(older_core);
+    // Other parallel tests can immediately bind that ephemeral port.
+    // This case simulates a standalone Core.
+    state.other_core = None;
 
-    trim_settled(&state, hours_later(13)).await;
+    trim_settled(&state, minutes_later(11)).await;
     assert_eq!(fs::read(&record).unwrap(), [0xff, 0, 0, 0, 0xff]);
     let left = allocated_bytes(&fs::metadata(&file).unwrap());
     assert!(left <= 17 * MIB as u64, "{left}");

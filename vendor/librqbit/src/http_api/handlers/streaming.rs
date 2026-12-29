@@ -89,6 +89,7 @@ pub async fn h_torrent_stream_file(
         }
 
         let end = end.unwrap_or(stream.len());
+        stream.set_read_limit(end);
 
         stream
             .seek(SeekFrom::Start(start))

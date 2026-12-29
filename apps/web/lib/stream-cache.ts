@@ -10,6 +10,11 @@ import { isAccessibilityRelease } from './stream-select';
 
 const STORAGE_KEY = 'cubo.streams.v1';
 const MAX_TITLES = 60;
+// Source lists can contain hundreds of releases, each with long tracker
+// URLs. Keep synchronous reads small and leave room for playback progress,
+// caption timings and preferences in the same origin's storage.
+const MAX_CACHE_CHARS = 512 * 1024;
+const MAX_LIST_CHARS = 64 * 1024;
 /** How long a fresh lookup gets before the saved list is used instead. */
 export const SLOW_LOOKUP_MS = 2_500;
 
@@ -22,7 +27,7 @@ function storageKey(mediaType: MediaType, imdbId: string, season?: number, episo
 function readAll(): Saved {
   try {
     const parsed = JSON.parse(localStorage.getItem(STORAGE_KEY) ?? '{}') as unknown;
-    return parsed && typeof parsed === 'object' ? (parsed as Saved) : {};
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? (parsed as Saved) : {};
   } catch {
     return {};
   }
@@ -36,13 +41,39 @@ export function loadStreams(key: string): Stream[] | null {
 export function saveStreams(key: string, streams: Stream[]): void {
   if (streams.length === 0) return;
   try {
+    // Only the offline fallback is bounded. The live race and manual
+    // source list can still use every candidate from the provider.
+    const fallback: Stream[] = [];
+    let remaining = MAX_LIST_CHARS;
+    for (const stream of streams) {
+      const cost = JSON.stringify(stream).length + 1;
+      if (cost > MAX_LIST_CHARS) continue;
+      if (cost > remaining) break;
+      remaining -= cost;
+      fallback.push(stream);
+    }
+    if (!fallback.length) return;
     const saved = readAll();
     delete saved[key];
-    saved[key] = { at: Date.now(), streams };
-    const entries = Object.entries(saved)
+    saved[key] = { at: Date.now(), streams: fallback };
+    let entries = Object.entries(saved)
+      .filter(([, entry]) => Number.isFinite(entry?.at) && Array.isArray(entry?.streams))
       .sort(([, a], [, b]) => a.at - b.at)
       .slice(-MAX_TITLES);
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(Object.fromEntries(entries)));
+    // A previous version may already have filled the quota. Shrink the
+    // oldest half and retry instead of silently freezing the cache forever.
+    while (entries.length) {
+      const value = JSON.stringify(Object.fromEntries(entries));
+      if (value.length <= MAX_CACHE_CHARS) {
+        try {
+          localStorage.setItem(STORAGE_KEY, value);
+          return;
+        } catch {
+          // The remaining origin quota can be smaller than our budget.
+        }
+      }
+      entries = entries.slice(Math.ceil(entries.length / 2));
+    }
   } catch {
     // Quota or private mode: playback still works from the network.
   }

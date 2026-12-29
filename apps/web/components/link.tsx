@@ -18,9 +18,12 @@ export const Link = forwardRef<HTMLAnchorElement, LinkProps>(function Link(
 ) {
   const core = useOptionalCore();
   const hoverPrefetchTimer = useRef<number | null>(null);
+  const hoverPreview = useRef<AbortController | null>(null);
   const hoverPreviewTimer = useRef<number | null>(null);
 
   const clearTimers = () => {
+    hoverPreview.current?.abort();
+    hoverPreview.current = null;
     if (hoverPrefetchTimer.current !== null) {
       window.clearTimeout(hoverPrefetchTimer.current);
       hoverPrefetchTimer.current = null;
@@ -31,7 +34,7 @@ export const Link = forwardRef<HTMLAnchorElement, LinkProps>(function Link(
     }
   };
 
-  useEffect(() => clearTimers, []);
+  useEffect(() => clearTimers, [href]);
 
   return (
     <RouterLink
@@ -47,7 +50,8 @@ export const Link = forwardRef<HTMLAnchorElement, LinkProps>(function Link(
           const connection = core.connection;
           hoverPreviewTimer.current = window.setTimeout(() => {
             hoverPreviewTimer.current = null;
-            warmPreviewForHref(connection, href);
+            hoverPreview.current = new AbortController();
+            warmPreviewForHref(connection, href, hoverPreview.current.signal);
           }, 450);
         }
         onPointerEnter?.(event);

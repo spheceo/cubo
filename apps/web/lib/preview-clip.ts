@@ -1,8 +1,9 @@
-import type { MediaDetails, MediaType } from '@cubo/core';
+import type { MediaDetails, MediaType, Stream } from '@cubo/core';
 import {
   buildMagnet,
   requestPreviewClip,
   type LocalEngineConnection,
+  type PreviewClipResult,
 } from './local-engine';
 import { queryClient, tmdbQueries } from './queries';
 import { fetchStreams } from './stream-cache';
@@ -124,72 +125,97 @@ export function resolveDailyPreview(item: MediaDetails): DailyPreviewPlan | null
   };
 }
 
-const warmedKeys = new Set<string>();
+type PreparedPreview = { clip: PreviewClipResult | null; streams: Stream[] };
+type PreviewJob = {
+  controller: AbortController;
+  promise: Promise<PreparedPreview>;
+  users: number;
+};
+
+const jobs = new Map<string, PreviewJob>();
 const TITLE_HREF_RE = /^\/(movie|tv)\/(\d+)(?:\/)?$/;
 
-/** Quietly asks Core to build and cache a title's daily preview clip in the
- *  background (for card hover and idle homepage hero warming). Core drops the
- *  request immediately if playback or another preview build is active. */
-export async function warmPreviewClip(
-  connection: LocalEngineConnection | null,
-  item: MediaDetails | null | undefined,
-): Promise<void> {
-  if (!connection?.sessions || !item?.imdbId) return;
-  if (typeof window !== 'undefined' && window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
-    return;
-  }
-  const plan = resolveDailyPreview(item);
-  if (!plan || warmedKeys.has(plan.cacheKey)) return;
-  warmedKeys.add(plan.cacheKey);
+async function prepareClip(
+  connection: LocalEngineConnection,
+  item: MediaDetails,
+  plan: DailyPreviewPlan,
+  background: boolean,
+  signal: AbortSignal,
+): Promise<PreparedPreview> {
+  const { cacheKey, mediaKey, fraction, target } = plan;
+  const payload = { cacheKey, mediaKey, title: item.title, fraction, background };
+  // A warm clip needs neither the provider nor a swarm. A cache-only
+  // request returns 204 on a miss and cannot start a session.
+  const cached = await requestPreviewClip(connection, { ...payload, sources: [] }, signal);
+  if (cached || signal.aborted || !item.imdbId) return { clip: cached, streams: [] };
 
-  try {
-    const streams = await fetchStreams(
-      item.mediaType,
-      item.imdbId,
-      plan.target?.season,
-      plan.target?.episode,
-    );
-    const episodeHint = plan.target
-      ? { season: plan.target.season, episode: plan.target.episode }
-      : null;
-    const sources = rankFastPreviewStreams(streams, item.originalLanguage, episodeHint)
-      .slice(0, 2)
-      .map((source) => ({
-        magnet: buildMagnet(source),
-        fileIndex: source.fileIdx ?? null,
-      }));
-    if (sources.length === 0) {
-      warmedKeys.delete(plan.cacheKey);
-      return;
-    }
-    const result = await requestPreviewClip(connection, {
-      cacheKey: plan.cacheKey,
-      mediaKey: plan.mediaKey,
-      title: item.title,
-      fraction: plan.fraction,
-      background: true,
-      sources,
+  const streams = await fetchStreams(item.mediaType, item.imdbId, target?.season, target?.episode);
+  if (signal.aborted) return { clip: null, streams: [] };
+  const sources = rankFastPreviewStreams(streams, item.originalLanguage, target)
+    .slice(0, 2)
+    .map((source) => ({ magnet: buildMagnet(source), fileIndex: source.fileIdx ?? null }));
+  const clip = sources.length ? await requestPreviewClip(connection, { ...payload, sources }, signal) : null;
+  return { clip, streams };
+}
+
+/** A hovered card can hand off its build to the visible hero. Cancel
+ *  orphaned work and retain no completed jobs or token-bearing URLs. */
+export async function dailyClip(
+  connection: LocalEngineConnection,
+  item: MediaDetails,
+  plan: DailyPreviewPlan,
+  signal: AbortSignal,
+  background = false,
+): Promise<PreparedPreview> {
+  if (signal.aborted) return { clip: null, streams: [] };
+  const key = `${connection.baseUrl}/${plan.cacheKey}`;
+  let job = jobs.get(key);
+  if (!job) {
+    const controller = new AbortController();
+    const promise = prepareClip(connection, item, plan, background, controller.signal).finally(() => {
+      if (jobs.get(key)?.controller === controller) jobs.delete(key);
     });
-    // If Core was busy with another warm-up or active playback, allow a later
-    // hover or visit to warm this key instead of permanently suppressing it.
-    if (!result) warmedKeys.delete(plan.cacheKey);
-  } catch {
-    warmedKeys.delete(plan.cacheKey);
+    job = { controller, promise, users: 0 };
+    jobs.set(key, job);
+  }
+  const entry = job;
+  entry.users++;
+  const release = () => {
+    if (--entry.users !== 0) return;
+    const cancel = () => {
+      if (!entry.users && jobs.get(key) === entry) {
+        jobs.delete(key);
+        entry.controller.abort();
+      }
+    };
+    if (background) setTimeout(cancel, 350);
+    else cancel();
+  };
+  signal.addEventListener('abort', release, { once: true });
+  try {
+    return await entry.promise;
+  } finally {
+    signal.removeEventListener('abort', release);
+    if (!signal.aborted) release();
   }
 }
 
-/** Warms the daily preview clip for a hovered `/movie/:id` or `/tv/:id` link. */
 export function warmPreviewForHref(
-  connection: LocalEngineConnection | null,
+  connection: LocalEngineConnection,
   href: string,
+  signal: AbortSignal,
 ): void {
-  if (!connection?.sessions) return;
+  if (!connection.sessions || document.hidden || window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
   const match = TITLE_HREF_RE.exec(href);
   if (!match) return;
   const mediaType = match[1] as MediaType;
   const id = Number(match[2]);
   void queryClient
     .fetchQuery(tmdbQueries.details(mediaType, id))
-    .then((details) => warmPreviewClip(connection, details))
+    .then(async (item) => {
+      if (signal.aborted || document.hidden) return;
+      const plan = resolveDailyPreview(item);
+      if (plan) await dailyClip(connection, item, plan, signal, true);
+    })
     .catch(() => undefined);
 }

@@ -6,6 +6,14 @@ export interface EpisodeRef {
   episode: number;
 }
 
+/** Called only for a media "ended" event. An HLS append failure can make
+ *  the browser's duration shorter than the actual program. Never advance
+ *  or mark it watched on an early end. Allow for rounded segment times. */
+export function reachedEpisodeEnd(position: number, duration: number): boolean {
+  return Number.isFinite(position) && Number.isFinite(duration)
+    && duration > 0 && position >= duration - Math.min(2, duration * 0.02);
+}
+
 /** Where "Next episode" goes from a playing episode: the next aired entry in
  *  the same season, else the premiere of the next season that has aired.
  *  Unaired candidates are skipped — jumping to one lands on the "hasn't come

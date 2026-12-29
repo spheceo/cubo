@@ -7,6 +7,7 @@ import type {
   WatchLaterItem,
 } from '@cubo/core';
 import { delayUnthrottled } from '@/lib/background-playback';
+import type { SubtitleWindow } from './subtitle-window';
 import { announceCacheClear } from './cache-events';
 
 /** The installed Core's fixed port. */
@@ -94,6 +95,18 @@ export interface LocalEngineConnection {
   webUrl?: string | null;
 }
 
+/** Resolving the same Core during a preview or source race should not
+ *  restart every library read, update check and storage subscription. */
+export function sameCoreConnection(
+  current: LocalEngineConnection | null,
+  next: LocalEngineConnection,
+): boolean {
+  return current?.baseUrl === next.baseUrl && current.port === next.port
+    && current.token === next.token && current.version === next.version
+    && current.transcode === next.transcode && current.sessions === next.sessions
+    && current.nativePlayer === next.nativePlayer && current.webUrl === next.webUrl;
+}
+
 export interface PlaybackUpdate {
   key: string;
   mediaId: number;
@@ -178,12 +191,21 @@ export function currentOriginCoreEndpoint(): string {
   return window.location.origin;
 }
 
-async function probeEndpoint(
-  baseUrl: string,
-  timeoutMs = DISCOVERY_TIMEOUT_MS,
-): Promise<LocalEngineConnection> {
+// Share concurrent checks only. Reconnecting after an expired session must
+// always be able to observe a restarted Core and its new credentials.
+const pendingProbes = new Map<string, Promise<LocalEngineConnection>>();
+
+function probeEndpoint(baseUrl: string): Promise<LocalEngineConnection> {
+  const pending = pendingProbes.get(baseUrl);
+  if (pending) return pending;
+  const request = readEndpoint(baseUrl).finally(() => pendingProbes.delete(baseUrl));
+  pendingProbes.set(baseUrl, request);
+  return request;
+}
+
+async function readEndpoint(baseUrl: string): Promise<LocalEngineConnection> {
   const controller = new AbortController();
-  const timeout = window.setTimeout(() => controller.abort(), timeoutMs);
+  const timeout = window.setTimeout(() => controller.abort(), DISCOVERY_TIMEOUT_MS);
 
   try {
     const response = await coreFetch(`${baseUrl}/v1/health`, {
@@ -596,6 +618,7 @@ export interface PlaybackSessionStatus {
   /** The file's audio tracks and the one playing (older Cores omit both). */
   audioTracks?: SessionAudioTrack[];
   audioIndex?: number;
+  embeddedSubtitles?: { number: number; language: string; hearingImpaired: boolean }[];
   /** Core re-encodes the picture instead of copying it (older Cores omit). */
   videoTranscode?: boolean;
   timeline: {
@@ -654,7 +677,7 @@ export async function createSession(
 /** Asks Core to warm a source the viewer is likely to open next (metadata,
  *  file header, probe) without downloading the whole file. Best-effort and
  *  fire-and-forget: older Cores without the route just 404. */
-export function prefetchSource(
+export async function prefetchSource(
   engine: LocalEngineConnection,
   request: {
     magnet: string;
@@ -664,14 +687,15 @@ export function prefetchSource(
     hevc: boolean;
     /** Where playback would go on: that part is warmed, not the opening. */
     resumeSeconds?: number;
+    nextForSession?: string;
   },
-): void {
-  if (!engine.sessions) return;
-  void engineFetch(engine, '/v1/prefetch', {
+): Promise<boolean> {
+  if (!engine.sessions) return false;
+  return engineFetch(engine, '/v1/prefetch', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(request),
-  }).catch(() => undefined);
+  }).then((response) => response.status === 202).catch(() => false);
 }
 
 export interface PreviewClipSource {
@@ -728,7 +752,7 @@ export async function getSession(
   signal?: AbortSignal,
 ): Promise<PlaybackSessionStatus> {
   const response = await engineFetch(engine, `/v1/sessions/${encodeURIComponent(id)}`, { signal });
-  if (response.status === 404) throw new SessionGoneError('The playback session ended.');
+  if (response.status === 404 || response.status === 401) throw new SessionGoneError('The playback session ended.');
   if (!response.ok) throw new Error(await readEngineError(response, 'Session status failed'));
   return (await response.json()) as PlaybackSessionStatus;
 }
@@ -768,13 +792,15 @@ export async function heartbeatSession(
   id: string,
   positionSeconds: number,
   playing: boolean,
+  signal?: AbortSignal,
 ): Promise<{ start: number; end: number }[] | null> {
   const response = await engineFetch(engine, `/v1/sessions/${encodeURIComponent(id)}/heartbeat`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ positionSeconds, playing }),
+    signal,
   });
-  if (response.status === 404) throw new SessionGoneError('The playback session ended.');
+  if (response.status === 404 || response.status === 401) throw new SessionGoneError('The playback session ended.');
   if (response.status !== 200) return null;
   const body = (await response.json().catch(() => null)) as { availableRanges?: unknown } | null;
   if (!Array.isArray(body?.availableRanges)) return null;
@@ -784,6 +810,22 @@ export async function heartbeatSession(
         Array.isArray(range) && Number.isFinite(range[0]) && Number.isFinite(range[1]),
     )
     .map(([start, end]) => ({ start, end }));
+}
+
+export async function sessionSubtitleWindow(
+  engine: LocalEngineConnection,
+  sessionId: string,
+  track: number,
+  positionSeconds: number,
+  signal: AbortSignal,
+): Promise<SubtitleWindow> {
+  const response = await engineFetch(
+    engine,
+    `/v1/sessions/${encodeURIComponent(sessionId)}/subtitles/${track}?positionSeconds=${positionSeconds}`,
+    { signal },
+  );
+  if (!response.ok) throw new Error(`Subtitle window unavailable (${response.status})`);
+  return response.json();
 }
 
 export interface SubtitleSyncCandidate {
@@ -821,7 +863,13 @@ export async function syncSessionSubtitles(
       },
     );
     if (response.status !== 200) return null;
-    return (await response.json()) as SubtitleSyncResult;
+    const result = (await response.json()) as SubtitleSyncResult;
+    // Older Cores can return very large offsets on seconds of audio.
+    const shift = Math.abs(result.offsetSeconds);
+    if (!Number.isFinite(shift) || !(shift <= (payload.maxOffsetSeconds ?? 60))
+      || !(result.audioDurationSeconds >= (shift > 2 ? 60 : 24))
+      || !payload.candidates.some((candidate) => candidate.id === result.trackId)) return null;
+    return result;
   } catch {
     return null;
   }

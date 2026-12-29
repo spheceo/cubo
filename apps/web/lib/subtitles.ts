@@ -67,39 +67,98 @@ export function parseSubtitleCues(source: string): SubtitleCue[] {
     const end = timestampSeconds(rawEnd.trim().split(/\s+/)[0] ?? '');
     if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) continue;
 
-    // Strip voice/ styling tags and leftover ASS overrides (`{\an8}`, `\N`
-    // from subtitles converted out of .ass); keep the text and its line breaks.
-    // `\anN` placement is kept on the cue so the overlay can honour it.
-    const body = lines.slice(timingIndex + 1).join('\n');
-    const align = assAlignment(body);
-    const text = body
-      .replace(/<[^>]+>/g, '')
-      .replace(/\{\\[^}]*\}/g, '')
-      .replace(/\\N/g, '\n')
-      .trim();
-    if (!text) continue;
-
-    const cue: SubtitleCue = { start, end, text: decodeEntities(text) };
-    if (align !== undefined && align !== 2) cue.align = align;
-    cues.push(cue);
+    const cue = cleanSubtitleCue({ start, end, text: lines.slice(timingIndex + 1).join('\n') });
+    if (cue) cues.push(cue);
   }
 
   cues.sort((a, b) => a.start - b.start || b.end - a.end);
   return cues;
 }
 
-/** Returns the cue covering `time`, or null between cues. */
-export function findActiveCue(cues: SubtitleCue[], time: number): SubtitleCue | null {
-  let low = 0;
-  let high = cues.length - 1;
-  while (low <= high) {
-    const middle = (low + high) >> 1;
-    const cue = cues[middle];
-    if (cue.end <= time) low = middle + 1;
-    else if (cue.start > time) high = middle - 1;
-    else return cue;
+/** Decode embedded text and external VTT identically. Render only plain
+ *  text and the optional ASS position, never provider-supplied markup. */
+export function cleanSubtitleCue({ start, end, text: body }: SubtitleCue): SubtitleCue | null {
+  if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start || typeof body !== 'string') return null;
+  const align = assAlignment(body);
+  // ASS vector drawings are coordinate lists, not dialogue. A line can
+  // switch back to normal text after a drawing.
+  let drawing = false;
+  const dialogue = body.includes('\\p') ? body.split(/(\{\\[^}]*\})/g).filter((part) => {
+    if (part.startsWith('{\\')) {
+      for (const match of part.matchAll(/\\p(\d+)/g)) drawing = Number(match[1]) > 0;
+      return false;
+    }
+    return !drawing;
+  }).join('') : body;
+  const text = dialogue
+    .replace(/<[^>]+>/g, '')
+    .replace(/\{\\[^}]*\}/g, '')
+    .replace(/\\[Nn]/g, '\n')
+    .replace(/\\h/g, ' ')
+    .trim();
+  if (!text) return null;
+  const cue: SubtitleCue = { start, end, text: decodeEntities(text) };
+  if (align !== undefined && align !== 2) cue.align = align;
+  return cue;
+}
+
+/** Choose one external file per language. A known-good audio match
+ *  survives provider reordering. A hash match beats an automatic estimate,
+ *  while the viewer's own selection or adjustment takes precedence. */
+export function pickReleaseTrack<T extends { id: string; hashMatch?: boolean }>(
+  ranked: T[],
+  failed: ReadonlySet<string>,
+  explicit: string | null | undefined,
+  timing: (track: T) => { trackId: string; at: number; manual?: boolean } | undefined,
+): T | undefined {
+  const available = ranked.filter((track) => !failed.has(track.id));
+  const cached = available.flatMap((track) => {
+    const saved = timing(track);
+    return saved?.trackId === track.id ? [{ track, saved }] : [];
+  }).sort((a, b) => b.saved.at - a.saved.at);
+  return available.find((track) => track.id === explicit)
+    ?? cached.find((entry) => entry.saved.manual)?.track
+    ?? available.find((track) => track.hashMatch)
+    ?? cached[0]?.track
+    ?? available[0];
+}
+
+/** Cue starts are sorted, ends need not be. A long sign can span several
+ *  lines of dialogue. Cache the rendered rows until the next boundary so
+ *  checking on every frame doesn't create garbage or re-render the player. */
+export function cueLookup(cues: SubtitleCue[]): (time: number) => SubtitleCue[] {
+  const lastEnd = new Float64Array(cues.length);
+  for (let i = 0; i < cues.length; i++) {
+    lastEnd[i] = Math.max(cues[i].end, i ? lastEnd[i - 1] : -Infinity);
   }
-  return null;
+  let from = Infinity;
+  let until = -Infinity;
+  let visible: SubtitleCue[] = [];
+  return (time) => {
+    if (time >= from && time < until) return visible;
+    let low = 0;
+    let high = cues.length;
+    while (low < high) {
+      const mid = (low + high) >>> 1;
+      if (cues[mid].start <= time) low = mid + 1;
+      else high = mid;
+    }
+    from = time;
+    until = cues[low]?.start ?? Infinity;
+    const positions = new Map<number, SubtitleCue>();
+    for (let i = low - 1; i >= 0 && lastEnd[i] > time; i--) {
+      const cue = cues[i];
+      if (cue.end <= time) continue;
+      until = Math.min(until, cue.end);
+      const at = cue.align ?? 2;
+      const later = positions.get(at);
+      if (!later || later.text !== cue.text) {
+        positions.set(at, later ? { ...cue, text: cue.text + '\n' + later.text } : cue);
+      }
+    }
+    visible = [...positions.values()];
+    return visible;
+  };
 }
 
 const SUBTITLER_CREDIT = /subtitles by|synced by|opensubtitles|addic7ed|subscene|www\.|\.com|\.org/i;
@@ -132,26 +191,25 @@ const cueCache = new Map<string, Promise<SubtitleCue[]>>();
  *  cached so a transient proxy error can be retried on reselection. */
 export function loadSubtitleCues(src: string): Promise<SubtitleCue[]> {
   const cached = cueCache.get(src);
-  if (cached) return cached;
+  if (cached) {
+    cueCache.delete(src);
+    cueCache.set(src, cached);
+    return cached;
+  }
 
-  const load = fetch(src)
+  const load: Promise<SubtitleCue[]> = fetch(src)
     .then((response) => {
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
       return response.text();
     })
-    .then((text) => {
-      const cues = parseSubtitleCues(text);
-      if (cues.length === 0) {
-        console.warn('[cubo] subtitle track parsed to zero cues:', src, text.slice(0, 80));
-      }
+    .then(parseSubtitleCues)
+    .catch(() => [] as SubtitleCue[])
+    .then((cues) => {
+      if (!cues.length && cueCache.get(src) === load) cueCache.delete(src);
       return cues;
-    })
-    .catch((error) => {
-      console.warn('[cubo] subtitle track failed to load:', src, error);
-      cueCache.delete(src);
-      return [] as SubtitleCue[];
     });
   cueCache.set(src, load);
+  if (cueCache.size > 8) cueCache.delete(cueCache.keys().next().value!);
   return load;
 }
 

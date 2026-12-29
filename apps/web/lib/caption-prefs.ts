@@ -68,10 +68,21 @@ export function isEnglish(language: string): boolean {
   return /^en(g|-|$)/i.test(language);
 }
 
+export function captionLanguage(language: string): string {
+  // Matroska and external providers use both ISO 639-1 and 639-2.
+  if (isEnglish(language)) return 'en';
+  try {
+    return Intl.getCanonicalLocales(language)[0]?.toLowerCase() ?? language.toLowerCase();
+  } catch {
+    return language.toLowerCase();
+  }
+}
+
 type CaptionTrack = { id: string; language: string };
 
 function matchingTrack(tracks: CaptionTrack[], language: string | null): CaptionTrack | undefined {
-  return tracks.find((track) => track.language.toLowerCase() === language?.toLowerCase())
+  const wanted = language ? captionLanguage(language) : null;
+  return tracks.find((track) => captionLanguage(track.language) === wanted)
     ?? tracks.find((track) => isEnglish(track.language));
 }
 

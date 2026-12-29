@@ -16,10 +16,8 @@ import { NotFoundPage } from '@/pages/not-found';
 import { SearchPage } from '@/pages/search';
 import { ServicePage } from '@/pages/service';
 import { TitlePage } from '@/pages/title';
+import { WatchPage } from '@/pages/watch';
 
-const WatchPage = lazy(() =>
-  import('@/pages/watch').then((module) => ({ default: module.WatchPage })),
-);
 const LegalPage = lazy(() =>
   import('@/pages/legal').then((module) => ({ default: module.LegalPage })),
 );

@@ -65,6 +65,8 @@ pub struct AudioTrack {
     /// raw lowercase tag; `None` for untagged or `und` tracks.
     pub language: Option<String>,
     pub default: bool,
+    #[serde(default)]
+    pub auxiliary: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -347,9 +349,7 @@ impl MediaProbe {
         let track = self
             .audio_tracks
             .iter()
-            .find(|track| track.language.as_deref() == Some(wanted))
-            .or_else(|| self.audio_tracks.iter().find(|track| track.default))
-            .or_else(|| self.audio_tracks.first());
+            .min_by_key(|track| (track.language.as_deref() != Some(wanted), track.auxiliary, !track.default));
         if let Some(track) = track {
             self.audio_stream_index = Some(track.index);
             self.audio_codec = track.codec.clone();
@@ -421,6 +421,7 @@ fn audio_tracks(streams: &[FfprobeStream]) -> Vec<AudioTrack> {
                 codec: stream.codec_name.clone(),
                 language,
                 default: stream.disposition.default == Some(1),
+                auxiliary: auxiliary_audio(stream),
             })
         })
         .collect()
@@ -473,41 +474,41 @@ struct FfprobeStream {
 #[derive(Default, Deserialize)]
 struct FfprobeTags {
     language: Option<String>,
+    title: Option<String>,
 }
 
 #[derive(Default, Deserialize)]
 struct FfprobeDisposition {
     default: Option<u8>,
+    comment: Option<u8>,
+    visual_impaired: Option<u8>,
 }
 
-/// Picks the audio track the viewer most likely wants: English first, then
-/// whatever the container marks as default, then the first audio stream.
+fn auxiliary_audio(stream: &FfprobeStream) -> bool {
+    stream.disposition.comment == Some(1)
+        || stream.disposition.visual_impaired == Some(1)
+        || stream.tags.title.as_ref().is_some_and(|title| {
+            let title = title.to_ascii_lowercase();
+            title.contains("commentary")
+                || title.contains("audio description")
+                || title.contains("descriptive audio")
+        })
+}
+
+/// Prefer normal dialogue, then English and the container default.
 fn pick_audio_stream(streams: &[FfprobeStream]) -> Option<&FfprobeStream> {
-    let is_audio = |stream: &&FfprobeStream| stream.codec_type.as_deref() == Some("audio");
-    let is_english = |stream: &&FfprobeStream| {
-        matches!(
-            stream
-                .tags
-                .language
-                .as_deref()
-                .map(str::to_ascii_lowercase)
-                .as_deref(),
-            Some("eng" | "en" | "english")
-        )
-    };
     streams
         .iter()
-        .filter(is_audio)
-        .find(is_english)
-        .or_else(|| {
-            streams
-                .iter()
-                .filter(is_audio)
-                .find(|stream| stream.disposition.default == Some(1))
+        .filter(|s| s.codec_type.as_deref() == Some("audio"))
+        .min_by_key(|stream| {
+            let english = stream.tags.language.as_deref().and_then(language_code) == Some("en");
+            (
+                auxiliary_audio(stream),
+                !english,
+                stream.disposition.default != Some(1),
+            )
         })
-        .or_else(|| streams.iter().find(is_audio))
 }
-
 
 /// Finds ffmpeg/ffprobe and probes sources. Probe results are kept per
 /// `torrent:file` for the skip-segments endpoint (chapters).
@@ -738,7 +739,25 @@ mod tests {
                 codec: Some(codec.into()),
                 language: language.map(str::to_owned),
                 default,
+                auxiliary: false,
             }
+        }
+
+        #[test]
+        fn commentary_and_descriptions_lose_to_dialogue() {
+            use super::super::{audio_tracks, pick_audio_stream, FfprobeStream};
+            let streams: Vec<FfprobeStream> = serde_json::from_str(r#"[
+                {"index":1,"codec_type":"audio","tags":{"language":"eng","title":"Director Commentary"},"disposition":{"default":1}},
+                {"index":2,"codec_type":"audio","tags":{"language":"eng"},"disposition":{"visual_impaired":1}},
+                {"index":3,"codec_type":"audio","tags":{"language":"eng"}}
+            ]"#).unwrap();
+            assert_eq!(pick_audio_stream(&streams).unwrap().index, Some(3));
+            let mut probe = dual();
+            probe.audio_tracks = audio_tracks(&streams);
+            assert_eq!(
+                probe.with_audio_language(Some("en")).audio_stream_index,
+                Some(3)
+            );
         }
 
         /// Dark's KONTRAST dual release: German original first, English dub

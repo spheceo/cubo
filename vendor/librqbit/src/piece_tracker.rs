@@ -310,7 +310,7 @@ impl PieceTracker {
     /// Callers releasing the tracker (e.g. on pause) can return their storage
     /// reservations instead of leaking them for the lifetime of the pause.
     pub fn inflight_pieces(&self) -> impl Iterator<Item = ValidPieceIndex> + '_ {
-        self.inflight.keys().copied()
+        self.inflight.keys().chain(self.checking.iter()).copied()
     }
 
     /// Consume the PieceTracker, requeuing any in-flight pieces.
@@ -765,10 +765,6 @@ impl PieceTracker {
     pub fn mark_piece_hash_failed(&mut self, piece: ValidPieceIndex) {
         self.checking.remove(&piece);
         self.chunks.mark_piece_broken_if_not_have(piece);
-    }
-
-    pub fn invalidate_piece(&mut self, piece: ValidPieceIndex) {
-        self.chunks.invalidate_piece(piece);
     }
 
     /// Release all pieces owned by a peer (on peer death).

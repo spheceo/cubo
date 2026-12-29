@@ -20,10 +20,37 @@
 - Only playback sessions and prefetch warm-ups may transfer; cached
   torrents pause when idle. Prefetched and never-played torrents stay
   parked (see [playback.md](playback.md)).
-- rqbit answers deleting a torrent it does not manage with a 500, not a
-  404. `rqbit_delete` checks the torrent is unknown before treating that as
-  done; otherwise pre-restart cache entries can never be evicted and the
-  budget falls on the title just watched.
+- On Unix, reserve an idle source by taking the exclusive lock on its
+  saved metadata through deletion and directory cleanup. Recheck use
+  after taking the lock. A detached torrent needs only file cleanup.
+  Older entries without metadata still use `rqbit_delete`, which checks
+  whether a 500 means the torrent is already gone before proceeding.
+
+## Streaming storage
+
+The download budget defaults to 1 GiB for a new configuration. Respect
+existing saved settings. This is an eviction target. Active sessions,
+warm-ups and the next episode are protected, and each remux and the
+preview cache have separate limits. Concurrent streams can exceed it.
+
+- For a file larger than 192 MiB, pieces wholly inside the area between
+  the first 16 MiB and last 8 MiB can use a shared 192 MiB temporary file
+  per torrent. Whole boundary pieces, smaller files and previously saved
+  data stay in the normal files. If fewer than eight pieces fit, use the
+  normal files. All session downloads still follow reader demand.
+- Reuse verified slots as readers advance. Never advertise or serve a slot
+  under a previous piece number. Reads outside the window fetch missing
+  pieces again. Only verified resident data can supply embedded captions.
+- Exclude temporary pieces from every saved bitfield, including the last
+  flush at pause. On close, copy already verified pieces near the mapped
+  resume range (4 MiB before and 8 MiB after) to durable storage. Closing
+  never starts a transfer for this. Release scratch space on pause once
+  grace periods expire. On Unix the anonymous file disappears on process
+  exit too. Include its allocated blocks in usage while it is open.
+- On Unix keep six recently used idle torrent handles where possible.
+  Detaching older ones uses the exclusive metadata lock, preserves saved
+  data and releases in-memory indexes. Opening a title can recreate its
+  handle from the saved metadata and verified bitfield.
 
 ## Trimming
 
@@ -36,7 +63,7 @@ file at full length with holes in it:
   becomes about 40 MB.
 - A title left part-way also keeps everything from two minutes before that
   point. After 30 days without watching, only five minutes past it.
-- This happens 12 hours after the title was last watched, checked every ten
+- This happens after ten idle minutes, checked every ten
   minutes. Over budget or on a tight disk it happens at once, least recently
   used first, and only then are whole titles evicted.
 - Files the library knows nothing about stay whole until space runs out. In
@@ -64,8 +91,7 @@ Rules that keep it safe:
   the other port (`beside_another_core`).
 - Holes are tried on a scratch file first. Where they do not work (exFAT and
   some network drives, and Windows for now) nothing is trimmed.
-- Playing a trimmed title downloads what is missing again. rqbit fetches what
-  is ahead of the viewer first and what is behind them last.
+- Playing a trimmed title downloads missing pieces as readers need them.
 
 ## What else Core keeps
 
@@ -75,3 +101,9 @@ All of it is cleared with the cache, small, and capped:
   keyframe index and useful peers (see [playback.md](playback.md)).
 - `catalog-cache/` — TMDB, stream-list and subtitle-list answers, gzipped, 48 MiB
   at most (see [player-and-library.md](player-and-library.md)).
+- `preview-clips/` — up to eight daily clips or 64 MiB. Clearing the
+  cache also clears these clips.
+
+The browser keeps up to 60 fallback source lists with a 65,536-character
+limit per list and a 524,288-character total. Drop old entries if the
+storage quota is tight. A write failure must never block playback.

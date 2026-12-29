@@ -13,7 +13,6 @@ import { WatchLaterList } from '@/components/watch-later-list';
 import { heroEntry } from '@/lib/library';
 import { partialDetails } from '@/lib/partial-details';
 import { preloadPlayer } from '@/lib/preload-player';
-import { warmPreviewClip } from '@/lib/preview-clip';
 import { useFeaturedTitle } from '@/lib/use-featured-title';
 import { tmdbQueries } from '@/lib/queries';
 import { useDocumentTitle } from '@/lib/use-document-title';
@@ -34,7 +33,6 @@ export function HomePage() {
     // The list already has its name, artwork and synopsis.
     placeholderData: featuredTitle ? partialDetails(featuredTitle) : undefined,
   });
-  const featuredDetails = featured.isPlaceholderData ? undefined : featured.data;
 
   // Something in progress takes the hero: the highest card in Continue
   // Watching with something to play. A show gets the episode strip, a
@@ -52,18 +50,8 @@ export function HomePage() {
 
   const resumed = resumeEntry && resumeTitle.data ? { entry: resumeEntry, title: resumeTitle.data } : null;
 
-  // Proactively warm the Home featured hero's preview clip in the background
-  // as soon as its details resolve (even when Continue Watching takes the hero,
-  // or before FeaturedHero finishes waiting on the library), so visiting Home
-  // or navigating back starts the hero preview immediately from disk cache.
-  useEffect(() => {
-    if (!connection || !featuredDetails) return;
-    const timer = window.setTimeout(() => {
-      void warmPreviewClip(connection, featuredDetails);
-    }, resumed ? 2_500 : 0);
-    return () => window.clearTimeout(timer);
-  }, [connection, featuredDetails, resumed]);
-
+  // The visible hero owns preview preparation. A resume hero must not
+  // start a second torrent for the featured title hidden behind it.
   useEffect(preloadPlayer, []);
 
   const error = movies.error ?? shows.error;

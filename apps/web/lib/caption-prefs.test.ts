@@ -34,3 +34,10 @@ test('original-language captions respect the viewer’s saved choice', () => {
   assert.equal(defaultSubtitleId(tracks, prefs('de'), true, true), null);
   assert.equal(defaultSubtitleId(tracks, prefs('de'), false, true), 'de');
 });
+
+test('an embedded track wins over the same language under another code', () => {
+  const options = [{ id: 'embedded', language: 'en' }, { id: 'external', language: 'eng' }];
+  assert.equal(preferredSubtitleId(options, prefs('eng')), 'embedded');
+  assert.equal(preferredSubtitleId(options, prefs('en-US')), 'embedded');
+  assert.equal(preferredSubtitleId([...options, { id: 'fr', language: 'fr' }], prefs('fra')), 'fr');
+});

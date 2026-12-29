@@ -58,11 +58,13 @@ import {
   getSubtitleMatch,
   shipClientLog,
   recordPlayback,
+  sessionSubtitleWindow,
   syncSessionSubtitles,
   type SkipSegments,
 } from '@/lib/local-engine';
 import { supportsHevcRemux } from '@/lib/media-compatibility';
 import {
+  captionLanguage,
   defaultSubtitleId,
   isEnglish,
   loadCaptionPrefs,
@@ -94,7 +96,7 @@ import { needsReencode, rememberReencode } from '@/lib/decode-fallback';
 import { detectRecapPreview, endWindow, recapWindow, withDialogueCredits, withRecapPreview } from '@/lib/recap-preview';
 import { forgetSource, loadShowSource, loadSource, rememberShowSource, rememberSource } from '@/lib/source-affinity';
 import { recentStalls, stalledTooLong, stuckAtPlayhead, stalledWithin, type Stall } from '@/lib/starvation';
-import { isNonSpeechCue, loadSubtitleCues, rankSubtitleTracks, rescaleSubtitleCues, type SubtitleCue } from '@/lib/subtitles';
+import { isNonSpeechCue, loadSubtitleCues, pickReleaseTrack, rankSubtitleTracks, rescaleSubtitleCues, type SubtitleCue } from '@/lib/subtitles';
 import { useDrawerDialog } from '@/lib/use-drawer-dialog';
 import { prefetchTitle, rankForPlayback } from '@/lib/source-prefetch';
 import { fetchStreams } from '@/lib/stream-cache';
@@ -116,7 +118,7 @@ const QUALITY_HOLD_MAX_MS = 15_000;
 /** A saved position moving back further than this is logged. */
 const BACKWARD_JUMP_LOG_SECONDS = 60;
 /** How close to the end the next episode gets warmed. */
-const NEXT_EPISODE_PREFETCH_SECONDS = 12 * 60;
+const NEXT_EPISODE_PREFETCH_SECONDS = 3 * 60;
 /** Core writes are coalesced; localStorage is updated on every tick. */
 const CORE_PROGRESS_MS = 5_000;
 /** Bytes that make the buffering stage feel "full" — playback usually starts well before this. */
@@ -176,6 +178,8 @@ function sessionStage(status: PlaybackSessionStatus): number {
   return STAGE.ready;
 }
 
+type ExternalSubtitle = PlayerSubtitle & { src: string };
+
 type SubtitleSyncReason = 'enable' | 'seek' | 'retry' | 'manual';
 
 type SubtitleSyncCacheEntry = {
@@ -215,10 +219,6 @@ function readSubtitleSyncCache(): Record<string, SubtitleSyncCacheEntry> {
   } catch {
     return {};
   }
-}
-
-function readSubtitleSyncCacheEntry(key: string): SubtitleSyncCacheEntry | null {
-  return readSubtitleSyncCache()[key] ?? null;
 }
 
 function writeSubtitleSyncCacheEntry(key: string, entry: SubtitleSyncCacheEntry): void {
@@ -295,7 +295,15 @@ export function WatchScreen({
   const [videoFps, setVideoFps] = useState<number | null>(null);
   const [activeKey, setActiveKey] = useState<string | null>(null);
   const [progress, setProgress] = useState(0);
-  const [subtitleTracks, setSubtitleTracks] = useState<PlayerSubtitle[]>([]);
+  const [externalTracks, setExternalTracks] = useState<ExternalSubtitle[]>([]);
+  const [fileTracks, setFileTracks] = useState<PlayerSubtitle[]>([]);
+  const subtitleTracks = useMemo(() => [...fileTracks, ...externalTracks], [fileTracks, externalTracks]);
+  // Storage may be unavailable. Keep this session's corrections while the
+  // active track changes to the winner of an audio match.
+  const timingRef = useRef(new Map<string, SubtitleSyncCacheEntry>());
+  const explicitCaptionRef = useRef<string | null | undefined>(undefined);
+  const failedCaptionIds = useRef(new Set<string>());
+  const activeAudioIndexRef = useRef<number | undefined>(undefined);
   const [activeSubtitleId, setActiveSubtitleId] = useState<string | null>(null);
   const [subtitleOffset, setSubtitleOffset] = useState(0);
   const [subtitleSyncState, setSubtitleSyncState] = useState<SubtitleSyncState>('idle');
@@ -338,7 +346,10 @@ export function WatchScreen({
   const cacheClearingRef = useRef(false);
   /** The Core playback session currently attached to the player. */
   const sessionRef = useRef<{ connection: LocalEngineConnection; id: string } | null>(null);
-  const subtitleCandidatesByLangRef = useRef<Map<string, PlayerSubtitle[]>>(new Map());
+  const userPausedRef = useRef(false);
+  const beatRef = useRef<() => void>(() => {});
+  const pendingRecoveryRef = useRef<{ id: string; failure?: PlayerFailure; gone: boolean } | null>(null);
+  const subtitleCandidatesByLangRef = useRef<Map<string, ExternalSubtitle[]>>(new Map());
   const manualOffsetRef = useRef(false);
   const syncAbortRef = useRef<AbortController | null>(null);
   const syncRetryTimerRef = useRef<number | null>(null);
@@ -356,6 +367,8 @@ export function WatchScreen({
   const releaseSession = useCallback(() => {
     const current = sessionRef.current;
     sessionRef.current = null;
+    userPausedRef.current = false;
+    pendingRecoveryRef.current = null;
     if (current) closeSession(current.connection, current.id);
   }, []);
 
@@ -392,6 +405,8 @@ export function WatchScreen({
 
   const pickSubtitle = useCallback(
     (id: string | null) => {
+      explicitCaptionRef.current = id;
+      failedCaptionIds.current.clear();
       setActiveSubtitleId(id);
       manualOffsetRef.current = false;
       setSubtitleOffset(0);
@@ -411,6 +426,8 @@ export function WatchScreen({
     // Pick purely by saved language (else English) — prefs.enabled is false
     // right now (that's why the viewer is toggling ON), so it must not gate
     // the choice.
+    explicitCaptionRef.current = undefined;
+    failedCaptionIds.current.clear();
     setActiveSubtitleId(preferredSubtitleId(subtitleTracks, { ...captionPrefs, enabled: true }));
     updateCaptionPrefs({ enabled: true });
     saveCaptionsOff(mediaType, mediaId, false);
@@ -421,12 +438,20 @@ export function WatchScreen({
   // Foreign audio turns captions on in English (or the viewer's caption
   // language) unless they switched them off for this title.
   useEffect(() => {
-    if (subtitleTracks.length === 0) return;
+    const explicit = explicitCaptionRef.current;
+    const available = subtitleTracks.filter((track) => !failedCaptionIds.current.has(track.id));
+    if (explicit === null || (explicit && available.some((track) => track.id === explicit))) {
+      setActiveSubtitleId(explicit);
+      return;
+    }
     const captionsOff = loadCaptionsOff(mediaType, mediaId);
-    setActiveSubtitleId((current) => {
-      if (current != null && subtitleTracks.some((track) => track.id === current)) return current;
-      return defaultSubtitleId(subtitleTracks, captionPrefs, foreignAudio, captionsOff);
-    });
+    // A provider can arrive after the in-file reader has given up, even
+    // while the player is paused. Reconsider the newly available tracks.
+    const failed = subtitleTracks.find((track) => track.id === explicit && failedCaptionIds.current.has(track.id));
+    const fallback = failed && available.find((track) => track.language === failed.language);
+    setActiveSubtitleId(fallback?.id ?? defaultSubtitleId(
+      available.length ? available : subtitleTracks, captionPrefs, foreignAudio, captionsOff,
+    ));
     // Only re-apply when a new title's track list lands or the audio changes.
     // eslint-disable-next-line react-hooks/exhaustive-deps -- captionPrefs intentionally read once per list
   }, [subtitleTracks, foreignAudio]);
@@ -593,13 +618,11 @@ export function WatchScreen({
     });
   }
 
-  /** Session-backed start. Sources race instead of queueing: the best one
-   *  gets a head start, a backup joins every RACE_STAGGER_MS while nothing is
-   *  clearly downloading (and at once when a racer fails), and the first to
-   *  become ready plays. The rest are closed. A dead source costs seconds,
-   *  not Core's resolve timeout. A lower-quality winner is held briefly while
-   *  a better-quality racer is still going, so a small 480p file cannot beat
-   *  a 1080p that is just slower to probe. */
+  /** A remembered source can start while alternatives load. Cold starts
+   *  launch the first two together. Backups join every RACE_STAGGER_MS
+   *  while nothing is downloading well, or immediately on failure.
+   *  Briefly hold a lower-quality winner while a better one is probing.
+   *  Close the rest when the winner is chosen. */
   async function raceSessions({
     connection,
     list,
@@ -902,6 +925,8 @@ export function WatchScreen({
   ) {
     lastPositionRef.current = startAt;
     setResumeAt(startAt);
+    const sameFile = activeInfoHashRef.current === stream.infoHash
+      && activeFileIndexRef.current === (ready.fileIndex ?? stream.fileIdx ?? 0);
     activeInfoHashRef.current = stream.infoHash;
     setActiveKey(streamKey(stream));
     setVideoFps(ready.videoFps ?? null);
@@ -912,6 +937,15 @@ export function WatchScreen({
     setPlayingRelease([ready.fileName ?? null, stream.title.split('\n')[0] || null]);
     setSkipSegments(null);
     sessionRef.current = { connection, id: ready.id };
+    activeAudioIndexRef.current = ready.audioIndex;
+    failedCaptionIds.current.clear();
+    if (!sameFile && explicitCaptionRef.current !== null) explicitCaptionRef.current = undefined;
+    setFileTracks((ready.embeddedSubtitles ?? []).map((track) => ({
+      id: `mkv:${track.number}`,
+      language: captionLanguage(track.language),
+      label: `${languageName(track.language) ?? track.language} · ${track.hearingImpaired ? 'SDH · ' : ''}In file`,
+      loadWindow: (position, signal) => sessionSubtitleWindow(connection, ready.id, track.number, position, signal),
+    })));
     setReencoding(ready.videoTranscode === true);
 
     const fileIndex = ready.fileIndex ?? stream.fileIdx ?? 0;
@@ -985,9 +1019,11 @@ export function WatchScreen({
   // from restarting playback whenever unrelated state changes.
   const startRef = useRef(start);
   const checkStarvedRef = useRef(checkStarved);
+  const recoverSessionRef = useRef(recoverSession);
   useEffect(() => {
     startRef.current = start;
     checkStarvedRef.current = checkStarved;
+    recoverSessionRef.current = recoverSession;
   });
 
   useEffect(() => {
@@ -1143,26 +1179,50 @@ export function WatchScreen({
   // Tell Core where the viewer is: it paces conversion from this and keeps
   // the session (and its file) alive while the tab is open, even paused.
   useEffect(() => {
-    if (status !== 'ready') return;
+    const session = sessionRef.current;
+    if (status !== 'ready' || !session) return;
+    let request: AbortController | null = null;
     const beat = () => {
-      const session = sessionRef.current;
-      if (!session) return;
-      void heartbeatSession(session.connection, session.id, lastPositionRef.current, true)
+      if (sessionRef.current !== session || cacheClearingRef.current) return;
+      request?.abort();
+      const controller = new AbortController();
+      request = controller;
+      const current = () => !controller.signal.aborted && sessionRef.current === session;
+      const playing = !userPausedRef.current;
+      void heartbeatSession(session.connection, session.id, lastPositionRef.current, playing, controller.signal)
         .then((ranges) => {
-          if (sessionRef.current?.id === session.id) setDownloadedRanges(ranges);
+          if (current()) setDownloadedRanges(ranges);
         })
-        .catch(() => undefined);
-      void checkStarvedRef.current(session);
+        .catch((error) => {
+          if (current() && error instanceof SessionGoneError) {
+            void recoverSessionRef.current(session, undefined, true);
+          }
+        });
+      if (playing) void checkStarvedRef.current(session);
     };
+    const onReturn = () => {
+      if (!document.hidden) beat();
+    };
+    beatRef.current = beat;
     beat();
     const interval = window.setInterval(beat, HEARTBEAT_MS);
-    return () => window.clearInterval(interval);
+    document.addEventListener('visibilitychange', onReturn);
+    window.addEventListener('pageshow', onReturn);
+    return () => {
+      request?.abort();
+      beatRef.current = () => {};
+      window.clearInterval(interval);
+      document.removeEventListener('visibilitychange', onReturn);
+      window.removeEventListener('pageshow', onReturn);
+    };
   }, [status, videoUrl]);
 
   // Closing the tab ends the session at once instead of after Core's idle
   // timeout (a beacon is the only request that survives unload).
   useEffect(() => {
-    const onPageHide = () => {
+    const onPageHide = (event: PageTransitionEvent) => {
+      // A back/forward-cache restore reuses the same player and refs.
+      if (event.persisted) return;
       const session = sessionRef.current;
       if (!session) return;
       navigator.sendBeacon(sessionCloseBeaconUrl(session.connection, session.id));
@@ -1257,31 +1317,6 @@ export function WatchScreen({
     [mediaType, season, episode, currentSeasonEpisodes.data, seasons],
   );
 
-  // Near the end of an episode, warm the next one so "Next episode" starts
-  // at once: its source list, metadata, file header and probe. Checked on a
-  // slow timer from the position refs — no re-render per tick.
-  useEffect(() => {
-    if (status !== 'ready' || !nextEpisode || !imdbId) return;
-    const target = nextEpisode;
-    const timer = window.setInterval(() => {
-      const duration = lastDurationRef.current || videoDurationHint || 0;
-      if (duration <= 0) return;
-      const remaining = duration - lastPositionRef.current;
-      if (remaining > NEXT_EPISODE_PREFETCH_SECONDS) return;
-      window.clearInterval(timer);
-      void prefetchTitle(playbackConnection.current, {
-        mediaType,
-        mediaId,
-        imdbId,
-        title,
-        originalLanguage,
-        season: target.season,
-        episode: target.episode,
-      });
-    }, 15_000);
-    return () => window.clearInterval(timer);
-  }, [status, nextEpisode, imdbId, mediaType, mediaId, title, originalLanguage, videoDurationHint]);
-
   // Episodes narrate their recap and teaser ("Previously on…", "Coming
   // soon on…"); the English subtitles say where both start even when no
   // crowd database has timings for the show. They also say when the story
@@ -1289,7 +1324,7 @@ export function WatchScreen({
   const introSegment = skipSegments?.intro ?? null;
   useEffect(() => {
     setEnglishCues(null);
-    const track = subtitleTracks.find((entry) => isEnglish(entry.language));
+    const track = externalTracks.find((entry) => isEnglish(entry.language));
     if (!track) return;
     let cancelled = false;
     void loadSubtitleCues(track.src).then((cues) => {
@@ -1298,7 +1333,7 @@ export function WatchScreen({
     return () => {
       cancelled = true;
     };
-  }, [subtitleTracks]);
+  }, [externalTracks]);
   const subtitleRecap = useMemo(
     () =>
       englishCues && mediaType === 'tv' && videoDurationHint
@@ -1314,6 +1349,30 @@ export function WatchScreen({
   const hasNextEpisode = nextEpisode != null;
   const playerEnd = useMemo(() => endWindow(playerSkips, hasNextEpisode), [playerSkips, hasNextEpisode]);
 
+  // Use the actual transition point when known. Keep the next episode
+  // close enough that its opening stays in Core's rolling window.
+  const handoffAt = playerEnd?.window.start ?? videoDurationHint;
+  const warmNextEpisode = useCallback(() => {
+    const session = sessionRef.current;
+    if (status !== 'ready' || !nextEpisode || !imdbId || !session) return;
+    if (userPausedRef.current || bufferingSinceRef.current != null) return;
+    const duration = handoffAt || lastDurationRef.current;
+    if (duration <= 0 || duration - lastPositionRef.current > NEXT_EPISODE_PREFETCH_SECONDS) return;
+    void prefetchTitle(session.connection, {
+      mediaType, mediaId, imdbId, title, originalLanguage,
+      season: nextEpisode.season,
+      episode: nextEpisode.episode,
+      audio: audioTargetRef.current,
+      nextForSession: session.id,
+    });
+  }, [status, nextEpisode, imdbId, mediaType, mediaId, title, originalLanguage, handoffAt]);
+  useEffect(() => {
+    if (status !== 'ready' || !nextEpisode || !imdbId) return;
+    warmNextEpisode();
+    const timer = window.setInterval(warmNextEpisode, 10_000);
+    return () => window.clearInterval(timer);
+  }, [status, nextEpisode, imdbId, warmNextEpisode, videoUrl]);
+
   useEffect(() => {
     if (!imdbId) return;
     let cancelled = false;
@@ -1325,7 +1384,7 @@ export function WatchScreen({
         // nearest one) comes first, so it is the one the menu keeps.
         const ranked = rankSubtitleTracks(tracks, playingRelease, videoFps);
         const displayNames = new Intl.DisplayNames(['en'], { type: 'language' });
-        const candidatesByLang = new Map<string, PlayerSubtitle[]>();
+        const candidatesByLang = new Map<string, ExternalSubtitle[]>();
         for (const track of ranked) {
           const candidate = playerSubtitleForTrack(track, displayNames);
           if (!candidate) continue;
@@ -1334,23 +1393,60 @@ export function WatchScreen({
             candidatesByLang.set(candidate.language, [...existing, candidate]);
           }
         }
-        const prepared = prepareSubtitles(ranked);
+        const cache = readSubtitleSyncCache();
+        const prepared: ExternalSubtitle[] = [];
+        for (const candidates of candidatesByLang.values()) {
+          const choice = pickReleaseTrack(candidates, failedCaptionIds.current, explicitCaptionRef.current, (track) => {
+            const key = syncKey(track);
+            return key ? timingRef.current.get(key) ?? cache[key] : undefined;
+          });
+          if (choice) prepared.push(choice);
+        }
         // Upgrade passes must never leave the viewer worse off: a release
         // match that comes up empty (provider doesn't know this hash) keeps
         // the title-ID tracks already on screen.
         if (subtitleMatch != null && prepared.length === 0) return;
         subtitleCandidatesByLangRef.current = candidatesByLang;
-        setSubtitleTracks(prepared);
+        // Reserve places for English and the viewer's preferred language
+        // without reordering the provider's menu.
+        const preferred = captionPrefs.language && captionLanguage(captionPrefs.language);
+        const keep = prepared.filter((track) => isEnglish(track.language) || track.language === preferred);
+        const others = prepared.filter((track) => !keep.includes(track)).slice(0, MAX_SUBTITLE_LANGUAGES - keep.length);
+        setExternalTracks(prepared.filter((track) => keep.includes(track) || others.includes(track)));
       })
       .catch(() => {
         // A failed upgrade likewise keeps working tracks; only a failed
         // first lookup means the title genuinely has none.
-        if (!cancelled && subtitleMatch == null) setSubtitleTracks([]);
+        if (!cancelled && subtitleMatch == null) setExternalTracks([]);
       });
     return () => {
       cancelled = true;
     };
   }, [mediaType, imdbId, season, episode, subtitleMatch, playingRelease, videoFps]);
+
+  function handleUnavailableSubtitle(id: string) {
+    if (id !== activeSubtitleId) return;
+    const track = subtitleTracks.find((entry) => entry.id === id);
+    if (!track) return;
+    failedCaptionIds.current.add(id);
+    const alternate = fileTracks.find((entry) => entry.language === track.language && !failedCaptionIds.current.has(entry.id));
+    if (alternate && track.loadWindow) {
+      explicitCaptionRef.current = alternate.id;
+      setActiveSubtitleId(alternate.id);
+      return;
+    }
+    const fallback = subtitleCandidatesByLangRef.current.get(track.language)
+      ?.find((entry) => !failedCaptionIds.current.has(entry.id));
+    if (!fallback) return;
+    explicitCaptionRef.current = fallback.id;
+    setExternalTracks((current) => replaceSubtitleTrack(current, fallback));
+    setActiveSubtitleId(fallback.id);
+  }
+
+  function syncKey(track: PlayerSubtitle) {
+    if (!activeInfoHashRef.current) return null;
+    return `v2:${activeInfoHashRef.current}:${activeFileIndexRef.current}:${activeAudioIndexRef.current ?? 'default'}:${track.id}`;
+  }
 
   async function runAutoSync(reason: SubtitleSyncReason, retryIndex = 0) {
     if (status !== 'ready' || activeSubtitleId == null) return;
@@ -1360,27 +1456,22 @@ export function WatchScreen({
     const activeTrack = subtitleTracks.find((track) => track.id === activeSubtitleId);
     if (!activeTrack) return;
 
-    const cacheKey = activeInfoHashRef.current
-      ? `${activeInfoHashRef.current}:${activeFileIndexRef.current}:${activeTrack.language}`
-      : null;
+    const cacheKey = syncKey(activeTrack);
     const rankedCandidates = subtitleCandidatesByLangRef.current.get(activeTrack.language) ?? [];
 
     if (reason === 'enable' && cacheKey) {
-      const cached = readSubtitleSyncCacheEntry(cacheKey);
-      if (cached && (cached.manual === true || Math.abs(cached.offsetSeconds) < 180)) {
+      const legacyKey = `${activeInfoHashRef.current}:${activeFileIndexRef.current}:${activeTrack.language}`;
+      const cache = readSubtitleSyncCache();
+      const legacy = cache[legacyKey];
+      const cached = timingRef.current.get(cacheKey) ?? cache[cacheKey] ?? (legacy?.manual ? legacy : null);
+      if (cached?.trackId === activeTrack.id && (cached.manual || (!activeTrack.hashMatch && !activeTrack.loadWindow))) {
         setSubtitleOffset(cached.offsetSeconds);
         manualOffsetRef.current = Boolean(cached.manual);
         setSubtitleSyncState(cached.manual ? 'idle' : 'synced');
-        if (cached.trackId !== activeTrack.id) {
-          const cachedTrack = rankedCandidates.find((track) => track.id === cached.trackId);
-          if (cachedTrack) {
-            setSubtitleTracks((current) => replaceSubtitleTrack(current, cachedTrack));
-            setActiveSubtitleId(cachedTrack.id);
-          }
-        }
         return;
       }
     }
+    if (activeTrack.loadWindow || (activeTrack.hashMatch && reason !== 'manual')) return;
 
     syncAbortRef.current?.abort();
     if (syncRetryTimerRef.current != null) {
@@ -1391,10 +1482,10 @@ export function WatchScreen({
     syncAbortRef.current = controller;
     if (reason === 'enable' || reason === 'manual') setSubtitleSyncState('syncing');
 
-    const candidates = [activeTrack];
+    const candidates: ExternalSubtitle[] = [activeTrack];
     for (const candidate of rankedCandidates) {
       if (candidates.length >= 3) break;
-      if (!candidates.some((track) => track.id === candidate.id)) candidates.push(candidate);
+      if (!failedCaptionIds.current.has(candidate.id) && !candidates.some((track) => track.id === candidate.id)) candidates.push(candidate);
     }
 
     const loaded = await Promise.all(
@@ -1432,23 +1523,21 @@ export function WatchScreen({
 
     if (result) {
       const snapped = Math.abs(result.offsetSeconds) < 0.08 ? 0 : Math.round(result.offsetSeconds * 100) / 100;
+      const winningTrack = candidates.find((track) => track.id === result.trackId);
+      if (!winningTrack) return;
       if (result.trackId !== activeTrack.id) {
-        const winningTrack = candidates.find((track) => track.id === result.trackId);
-        if (winningTrack) {
-          setSubtitleTracks((current) => replaceSubtitleTrack(current, winningTrack));
-          setActiveSubtitleId(result.trackId);
-        }
+        explicitCaptionRef.current = result.trackId;
+        setExternalTracks((current) => replaceSubtitleTrack(current, winningTrack));
+        setActiveSubtitleId(result.trackId);
       }
       setSubtitleOffset(snapped);
       manualOffsetRef.current = false;
       setSubtitleSyncState('synced');
-      if (cacheKey) {
-        writeSubtitleSyncCacheEntry(cacheKey, {
-          trackId: result.trackId,
-          offsetSeconds: snapped,
-          manual: false,
-          at: Date.now(),
-        });
+      const winningKey = syncKey(winningTrack);
+      if (winningKey) {
+        const entry = { trackId: result.trackId, offsetSeconds: snapped, manual: false, at: Date.now() };
+        timingRef.current.set(winningKey, entry);
+        writeSubtitleSyncCacheEntry(winningKey, entry);
       }
       shipClientLog(session.connection, 'info', 'subtitle_synced', {
         reason,
@@ -1476,7 +1565,14 @@ export function WatchScreen({
   runAutoSyncRef.current = runAutoSync;
 
   useEffect(() => {
-    if (status !== 'ready' || activeSubtitleId == null) return;
+    manualOffsetRef.current = false;
+    setSubtitleOffset(0);
+    setSubtitleSyncState('idle');
+  }, [activeSubtitleId]);
+
+  const selectedCaption = subtitleTracks.find((track) => track.id === activeSubtitleId);
+  useEffect(() => {
+    if (status !== 'ready' || !selectedCaption) return;
     void runAutoSyncRef.current('enable');
     return () => {
       syncAbortRef.current?.abort();
@@ -1486,7 +1582,7 @@ export function WatchScreen({
         syncRetryTimerRef.current = null;
       }
     };
-  }, [status, activeSubtitleId, subtitleTracks, videoFps]);
+  }, [status, selectedCaption, videoFps, videoUrl]);
 
   const handleManualSubtitleOffset = useCallback(
     (nextOffset: number) => {
@@ -1501,16 +1597,11 @@ export function WatchScreen({
         syncRetryTimerRef.current = null;
       }
       const activeTrack = subtitleTracks.find((track) => track.id === activeSubtitleId);
-      if (activeSubtitleId != null && activeTrack && activeInfoHashRef.current) {
-        writeSubtitleSyncCacheEntry(
-          `${activeInfoHashRef.current}:${activeFileIndexRef.current}:${activeTrack.language}`,
-          {
-            trackId: activeSubtitleId,
-            offsetSeconds: rounded,
-            manual: true,
-            at: Date.now(),
-          },
-        );
+      const key = activeTrack && syncKey(activeTrack);
+      if (activeSubtitleId != null && key) {
+        const entry = { trackId: activeSubtitleId, offsetSeconds: rounded, manual: true, at: Date.now() };
+        timingRef.current.set(key, entry);
+        writeSubtitleSyncCacheEntry(key, entry);
       }
     },
     [activeSubtitleId, subtitleTracks],
@@ -1610,6 +1701,7 @@ export function WatchScreen({
       });
     }
     if (Math.abs(targetSeconds - from) > 90 && !manualOffsetRef.current && activeSubtitleId != null) {
+      syncAbortRef.current?.abort();
       if (syncRetryTimerRef.current != null) window.clearTimeout(syncRetryTimerRef.current);
       syncRetryTimerRef.current = window.setTimeout(() => {
         syncRetryTimerRef.current = null;
@@ -1826,18 +1918,29 @@ export function WatchScreen({
   async function recoverSession(
     session: { connection: LocalEngineConnection; id: string },
     failure?: PlayerFailure,
+    gone = false,
   ) {
-    if (recoveringRef.current === session.id) return;
+    if (sessionRef.current?.id !== session.id || cacheClearingRef.current || recoveringRef.current === session.id) return;
+    if (userPausedRef.current) {
+      pendingRecoveryRef.current = { id: session.id, failure, gone };
+      return;
+    }
     recoveringRef.current = session.id;
     const attempt = attemptRef.current;
     let sessionStatus: PlaybackSessionStatus | null = null;
-    let gone = false;
-    try {
-      sessionStatus = await getSession(session.connection, session.id);
-    } catch (reason) {
-      gone = reason instanceof SessionGoneError;
+    if (!gone) {
+      try {
+        sessionStatus = await getSession(session.connection, session.id);
+      } catch (reason) {
+        gone = reason instanceof SessionGoneError;
+      }
     }
     if (attemptRef.current !== attempt || sessionRef.current?.id !== session.id) return;
+    if (userPausedRef.current) {
+      recoveringRef.current = null;
+      pendingRecoveryRef.current = { id: session.id, failure, gone };
+      return;
+    }
     shipClientLog(session.connection, 'warn', 'session_error', {
       gone,
       phase: sessionStatus?.phase,
@@ -1871,7 +1974,10 @@ export function WatchScreen({
     if (healthy && recoveries.count < RECOVERY_LIMIT) {
       recoveriesRef.current = { ...recoveries, count: recoveries.count + 1 };
       const index = sources.findIndex((stream) => streamKey(stream) === activeKey);
-      void start(sources, Math.max(0, index), true, lastPositionRef.current);
+      // An expired session says nothing about source health. Reopen the
+      // exact file and keep the viewer's manual/automatic selection policy.
+      const list = index < 0 && active ? [active, ...sources] : sources;
+      void start(list, Math.max(0, index), activeAutoRef.current, lastPositionRef.current);
       return;
     }
     failOver();
@@ -1990,6 +2096,7 @@ export function WatchScreen({
           backHref={backHref}
           onBack={goBack}
           onPickSubtitle={pickSubtitle}
+          onSubtitleUnavailable={handleUnavailableSubtitle}
           onEnableCaptions={enableCaptions}
           captionSize={captionPrefs.size}
           onPickCaptionSize={(size: CaptionSize) => updateCaptionPrefs({ size })}
@@ -2009,6 +2116,17 @@ export function WatchScreen({
           onPlaybackProgress={savePlaybackProgress}
           downloadedRanges={downloadedRanges}
           reencoding={reencoding}
+          onUserPauseChange={(paused) => {
+            userPausedRef.current = paused;
+            const pending = pendingRecoveryRef.current;
+            const session = sessionRef.current;
+            if (!paused && session && pending?.id === session.id) {
+              pendingRecoveryRef.current = null;
+              void recoverSession(session, pending.failure, pending.gone);
+            } else {
+              beatRef.current();
+            }
+          }}
           onPlaying={() => {
             if (activeSourceRef.current && rememberableRef.current) {
               rememberSource(itemKey, activeSourceRef.current);
@@ -2055,6 +2173,7 @@ export function WatchScreen({
               stallsRef.current = stallsRef.current.map((stall) => (stall.end == null ? { ...stall, end: now } : stall));
             }
             bufferingSinceRef.current = buffering ? bufferingSinceRef.current ?? now : null;
+            if (!buffering) warmNextEpisode();
           }}
           />
           {audioNotice ? (
@@ -2300,7 +2419,7 @@ function PlayerEpisodes({
 
 const MAX_SUBTITLE_LANGUAGES = 18;
 
-function playerSubtitleForTrack(track: SubtitleTrack, displayNames: Intl.DisplayNames): PlayerSubtitle | null {
+function playerSubtitleForTrack(track: SubtitleTrack, displayNames: Intl.DisplayNames): ExternalSubtitle | null {
   let label: string | undefined;
   try {
     label = displayNames.of(track.language);
@@ -2311,39 +2430,17 @@ function playerSubtitleForTrack(track: SubtitleTrack, displayNames: Intl.Display
   return {
     id: track.id,
     src: apiUrl(`/api/subtitle-file?url=${encodeURIComponent(track.url)}&enc=2`),
-    language: track.language,
+    language: captionLanguage(track.language),
     label,
-    fps: track.fps,
+    hashMatch: track.hashMatch,
+    fps: track.hashMatch ? undefined : track.fps,
   };
 }
 
-function replaceSubtitleTrack(tracks: PlayerSubtitle[], candidate: PlayerSubtitle): PlayerSubtitle[] {
+function replaceSubtitleTrack(tracks: ExternalSubtitle[], candidate: ExternalSubtitle): ExternalSubtitle[] {
   const index = tracks.findIndex((track) => track.language === candidate.language);
   if (index === -1) return [...tracks, candidate];
   const next = [...tracks];
   next[index] = candidate;
   return next;
-}
-
-function prepareSubtitles(tracks: SubtitleTrack[]): PlayerSubtitle[] {
-  const seen = new Set<string>();
-  const displayNames = new Intl.DisplayNames(['en'], { type: 'language' });
-  const prepared: PlayerSubtitle[] = [];
-  // The menu keeps the provider's order but never cuts English: it is the
-  // caption default, and recap/credits detection reads it.
-  const english = tracks.find((track) => isEnglish(track.language));
-
-  for (const track of tracks) {
-    if (prepared.length === MAX_SUBTITLE_LANGUAGES - 1 && english && !seen.has(english.language) && track !== english) {
-      continue;
-    }
-    if (seen.has(track.language)) continue;
-    seen.add(track.language);
-    const preparedTrack = playerSubtitleForTrack(track, displayNames);
-    if (!preparedTrack) continue;
-    prepared.push(preparedTrack);
-    if (prepared.length >= MAX_SUBTITLE_LANGUAGES) break;
-  }
-
-  return prepared;
 }

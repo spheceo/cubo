@@ -2,7 +2,8 @@ import type { MediaType } from '@cubo/core';
 import { useQuery } from '@tanstack/react-query';
 import { useRef } from 'react';
 import { useParams, useSearchParams } from 'react-router';
-import { WatchScreen } from '@/components/watch-screen';
+import { CatalogError } from '@/components/catalog-error';
+import { playerModule } from '@/lib/preload-player';
 import { tmdbQueries } from '@/lib/queries';
 import { useDocumentTitle } from '@/lib/use-document-title';
 import { NotFoundPage } from './not-found';
@@ -18,6 +19,7 @@ export function WatchPage() {
   const mediaType = parseMediaType(params.mediaType);
   const id = Number(params.id);
   const valid = mediaType !== null && Number.isFinite(id);
+  const player = useQuery({ ...playerModule, enabled: valid });
 
   const details = useQuery({
     ...tmdbQueries.details(mediaType ?? 'movie', id),
@@ -41,10 +43,12 @@ export function WatchPage() {
   useDocumentTitle(details.data ? `Watch ${details.data.title}` : 'Watch');
 
   if (!valid || details.error) return <NotFoundPage />;
-  if (!details.data || !mediaType) {
+  if (player.error) return <CatalogError message="The player could not be loaded." />;
+  if (!details.data || !mediaType || !player.data) {
     return <div className="fixed inset-0 bg-black" aria-label="Loading player" />;
   }
 
+  const { WatchScreen } = player.data;
   const currentEpisode =
     mediaType === 'tv'
       ? season.data?.find((entry) => entry.episodeNumber === resolvedEpisode)

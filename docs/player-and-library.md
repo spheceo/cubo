@@ -29,6 +29,12 @@
   intros" and "Play next episode". With the latter off, the credits still
   take over with Next episode, but there is no countdown and nothing
   advances on its own. Both default on and persist locally.
+- An episode can finish without a credits marker. On the actual media
+  end event, compare the playhead to the full program duration, allowing
+  two seconds or 2%, whichever is smaller. Only then mark it complete
+  and advance once if auto-play is on, the viewer is active and they
+  have not dismissed the prompt. Otherwise leave Next episode available
+  when a following episode has aired. An early stream end is not completion.
 - Credits must never start while the story is still going: ending early
   skips story, a late prompt only costs seconds of credits. Crowd databases
   time credits on someone else's copy, and IntroDB starts Wayward Pines'
@@ -85,30 +91,27 @@
 
 - The captions button and the Subtitles settings row only show when the
   title has subtitle tracks.
-- Subtitles are timed on one release, and the provider (OpenSubtitles via
-  the Stremio addon) lists them in its own order whatever file is
-  playing; it ignores the `filename` hint. Within each language the menu
-  keeps the track that best matches the playing release
-  (`rankSubtitleTracks`): a hash match, then the same release group
-  (`-DEMAND`), then the same source (Blu-ray and web count as close, HDTV
-  and DVD do not), read from the file name and then the torrent name.
-  Ties keep the provider's order. An HDTV track on a web or Blu-ray file
-  runs seconds behind.
-- Turning captions on picks the viewer's last-picked caption language,
-  else English wherever it sits in the provider's list, else the first
-  track (`preferredSubtitleId`). When playback is ready, `WatchScreen`
-  automatically runs Core's audio-to-subtitle alignment
-  (`syncSessionSubtitles`) across the top 3 candidates for that language
-  (switching to a better-correlated candidate when found, rescaling
-  `fpsMilli` mismatches against `videoFps`, caching offsets locally and on
-  Core, retrying while opening dialogue buffers, and re-checking quietly
-  after >90 s seeks). `PlayerSettings → Subtitles → Sync` exposes manual
-  ±0.1 s / ±0.5 s nudges, Reset, and Auto-sync now. The menu keeps the
-  provider's order and caps at 18 languages, but never cuts English.
-- Subtitle cues honour a leftover ASS `{\anN}` tag: 7–9 go to the top
-  (below the top chrome when it shows), 4–6 to the middle, left/centre/right
-  by column. Every other `{\…}` override is stripped, and `\N` becomes a
-  line break.
+- Prefer full dialogue in the chosen language from the playing Matroska
+  file, with regular text ahead of hearing-impaired text. Ignore forced,
+  signs-only, commentary, disabled and unsupported tracks. The supported
+  embedded formats are UTF-8 text, ASS and SSA. A scene without dialogue
+  is valid. If the data is unavailable after retries, try another track in
+  that language, including delayed external results.
+- External subtitles are ranked per language by file hash, release group,
+  release type and frame rate. Retry alternatives when a download fails
+  or contains no usable cues. Keep English and the saved language in the
+  menu even when limiting external languages to 18. Turning captions on
+  uses the saved language, then English, then the first available track.
+- External auto-sync checks up to three candidates against the chosen
+  audio. See [playback.md](playback.md) for the confidence rules. Recheck
+  on large seeks unless the viewer has made a manual correction. Key saved
+  offsets by source, file, audio stream and subtitle track. Keep legacy
+  manual corrections and discard legacy automatic estimates. In-file text
+  skips automatic sync. The Sync menu supports manual adjustments and reset.
+- Show concurrent cues together and keep active long lines across caption
+  refreshes. Honour ASS `{\anN}` alignment, replace `\N` with a line
+  break and strip overrides and vector drawings. Cancel stale caption
+  reads when seeking, changing tracks or leaving the episode.
 - The player chrome never fades while a menu is open (settings, the
   Episodes drawer via `menuOpen`); moving over it does not re-arm the
   fade, which resumes once the menu closes.
@@ -204,9 +207,13 @@
   strip thumbnails w780, which stay sharp on 2x screens when the picked
   one scales up. Its images are not
   draggable, and a drag's closing click is not a pick.
-- Once the page is idle, the strip preloads every episode's full-size
-  still (nearest the picked one first, two at a time) so stepping along
-  it never waits on the network.
+- Once idle, the strip preloads up to two full-size stills on each
+  side of the selection, two requests at a time. Cancel outstanding
+  image loads when the selection changes or the strip unmounts.
+- Play previews only in visible heroes when motion is enabled. Stop
+  playback and release the video source on scroll-away or tab hide.
+  Reuse a daily clip before requesting new sources. See
+  [preview behavior](playback.md#previews).
 - Pages fade in when the path changes (`.route-enter`, opacity only:
   a transform would trap fixed overlays inside the page). Keep it short
   (200 ms): the page is usually ready before the fade is over.

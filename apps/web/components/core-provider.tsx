@@ -18,6 +18,7 @@ import {
   getLibrary,
   PairingRequiredError,
   removeHistoryItem,
+  sameCoreConnection,
   setWatchLater,
   type LocalEngineConnection,
 } from '@/lib/local-engine';
@@ -114,7 +115,7 @@ export function CoreProvider({ children }: { children: React.ReactNode }) {
     const next = pageCoreEndpoint
       ? await connectCoreEndpoint(pageCoreEndpoint)
       : await discoverLocalEngine(hostedEndpoint || savedEndpoint);
-    setConnection(next);
+    setConnection((current) => sameCoreConnection(current, next) ? current : next);
     return next;
   }, [hostedEndpoint, savedEndpoint]);
 

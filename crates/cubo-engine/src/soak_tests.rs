@@ -859,6 +859,17 @@ async fn reopening_a_downloaded_source_needs_no_swarm() {
     .await;
     let first_id = first["id"].as_str().unwrap();
     // Download the whole file, then close: the torrent stays managed, paused.
+    client
+        .http
+        .get(client.media_url(first_id, "stream"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
     let started = Instant::now();
     loop {
         let (_, status) = client
@@ -950,10 +961,36 @@ async fn a_trimmed_title_starts_from_disk_and_fills_in_again() {
         async move { request.await.unwrap().error_for_status().unwrap().bytes().await.unwrap() }
     };
 
+    // Demand-driven downloads no longer fill the movie in the background.
+    // A second viewer reads it to the end to create a genuinely complete copy.
+    let read_all = || async {
+        let mut native = request.clone();
+        native["native"] = json!(true);
+        let (direct, _) = open_session(&client, native).await;
+        let id = direct["id"].as_str().unwrap();
+        let mut response = client
+            .http
+            .get(client.media_url(id, "stream"))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        let mut received = 0;
+        while let Some(chunk) = response.chunk().await.unwrap() {
+            received += chunk.len() as u64;
+        }
+        assert_eq!(received, size);
+        client
+            .json(reqwest::Method::DELETE, &format!("/v1/sessions/{id}"), None)
+            .await;
+    };
+
     let (first, _) = open_session(&client, request.clone()).await;
     let id = first["id"].as_str().unwrap().to_string();
     let opening = segment(&id, "hls/0.m4s").await;
     let middle = segment(&id, "hls/90.m4s").await;
+    read_all().await;
     wait_until("the download", async || {
         let (_, status) = client.json(reqwest::Method::GET, &format!("/v1/sessions/{id}"), None).await;
         status["torrent"]["finished"].as_bool() == Some(true)
@@ -979,13 +1016,14 @@ async fn a_trimmed_title_starts_from_disk_and_fills_in_again() {
     client.json(reqwest::Method::DELETE, &format!("/v1/sessions/{id}"), None).await;
 
     seeder.unpause(&seeder.get(0.into()).unwrap()).await.unwrap();
-    let (online, _) = open_session(&client, request).await;
+    let (online, _) = open_session(&client, request.clone()).await;
     let id = online["id"].as_str().unwrap().to_string();
     let refetched = tokio::time::timeout(Duration::from_secs(30), segment(&id, "hls/90.m4s")).await;
     assert!(refetched.expect("the middle comes back") == middle, "the middle changed");
 
     // This time even the opening and index won't fit. Trimming detaches
     // the torrent from rqbit before eviction removes the same cache entry.
+    read_all().await;
     wait_until("the second download", async || {
         let (_, status) = client.json(reqwest::Method::GET, &format!("/v1/sessions/{id}"), None).await;
         status["torrent"]["finished"].as_bool() == Some(true)
@@ -1009,8 +1047,41 @@ async fn wait_until(what: &str, mut done: impl AsyncFnMut() -> bool) {
     }
 }
 
-/// A prefetch warms probe and metadata, then parks the torrent; the session
-/// that follows goes straight to ready.
+/// A title visit starts a prefetch and immediately asks for a clip.
+/// Only the prefetch knows the seed. A second independent lookup from
+/// the preview would fail before the first one returned any metadata.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn preview_joins_the_title_page_metadata_lookup() {
+    let Some(fixture) = fixture_mp4(31) else {
+        eprintln!("skipping: needs ffmpeg on PATH");
+        return;
+    };
+    let root = std::env::temp_dir().join(format!("cubo-preview-race-{}", uuid::Uuid::new_v4()));
+    let seed_root = root.join("seed");
+    std::fs::create_dir_all(&seed_root).unwrap();
+    let movie = seed_root.join("Movie.mp4");
+    std::fs::copy(fixture, &movie).unwrap();
+    let seeder = loopback_seeder(&seed_root).await;
+    let torrent = seed(&seeder, &movie, "Movie.mp4", 10_000).await;
+    let core = spawn_test_core(&root.join("core"), 1024 * 1024 * 1024).await;
+    let client = Client::new(&core);
+    let warm = json!({ "magnet": torrent.magnet, "peers": [seeder.listen_addr().unwrap()] });
+    let (status, _) = client
+        .json(reqwest::Method::POST, "/v1/prefetch", Some(warm))
+        .await;
+    assert_eq!(status, 202);
+    let preview = json!({ "magnet": torrent.magnet, "skipIndex": true, "native": true });
+    let (ready, _) = open_session(&client, preview).await;
+    assert_eq!(ready["fileName"], "Movie.mp4");
+    let id = ready["id"].as_str().unwrap();
+    client
+        .json(reqwest::Method::DELETE, &format!("/v1/sessions/{id}"), None)
+        .await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A prefetch warms the probe and metadata, then parks the torrent.
+/// The following session goes straight to ready.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn prefetched_source_starts_without_probing() {
     if ffmpeg().is_none() {
@@ -1235,4 +1306,255 @@ async fn many_waiting_readers_do_not_starve_the_download() {
     }
     eprintln!("{READERS} waiting readers served in {:?}", started.elapsed());
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Cross the source window, seek into the retired part, and compare actual
+/// HTTP bytes against the seeder. Also verify the piece record a restarted
+/// Core will trust. This test uses about 500 MiB of temporary disk.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "local large-file storage and byte-integrity test"]
+async fn rolling_playback_window() {
+    use std::io::{Read, Seek as _, SeekFrom, Write};
+
+    const MIB: u64 = 1024 * 1024;
+    const LENGTH: u64 = 272 * MIB;
+    let Some(fixture) = fixture_mp4(30) else {
+        eprintln!("skipping: needs ffmpeg on PATH");
+        return;
+    };
+    let root = std::env::temp_dir().join(format!("cubo-window-{}", uuid::Uuid::new_v4()));
+    let seed_root = root.join("seed");
+    std::fs::create_dir_all(&seed_root).unwrap();
+    let name = "Window.2026.mp4";
+    let movie = seed_root.join(name);
+    // A valid trailing 'free' box. Every piece is different, so a reader
+    // accidentally served from a recycled slot will fail the comparison.
+    let original = std::fs::copy(fixture, &movie).unwrap();
+    {
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&movie)
+            .unwrap();
+        file.write_all(&((LENGTH - original) as u32).to_be_bytes())
+            .unwrap();
+        file.write_all(b"free").unwrap();
+        let mut piece = vec![0u8; PIECE_BYTES as usize];
+        let mut at = original + 8;
+        while at < LENGTH {
+            for (i, word) in piece.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+                word.copy_from_slice(&(at + i as u64 * 8).to_le_bytes());
+            }
+            let count = (LENGTH - at).min(PIECE_BYTES as u64);
+            file.write_all(&piece[..count as usize]).unwrap();
+            at += count;
+        }
+    }
+
+    let seeder = loopback_seeder(&seed_root).await;
+    let torrent = seed(&seeder, &movie, name, 96 * 1024).await;
+    let peer = seeder.listen_addr().unwrap();
+    let core_root = root.join("core");
+    let core = spawn_test_core(&core_root, 1024 * MIB).await;
+    let client = Client::new(&core);
+    let used = async || {
+        let (status, cache) = client.json(reqwest::Method::GET, "/v1/cache", None).await;
+        assert_eq!(status, 200);
+        cache["usedBytes"].as_u64().unwrap()
+    };
+    let request = json!({ "magnet": torrent.magnet, "peers": [peer], "hevc": false });
+    assert_eq!(
+        client
+            .json(reqwest::Method::POST, "/v1/prefetch", Some(request.clone()))
+            .await
+            .0,
+        202
+    );
+    wait_until("opening was prefetched", async || used().await >= 8 * MIB).await;
+    // Stay idle beyond the old established peer timeout. A speculative
+    // visit should not fetch the whole film, even on a very fast swarm.
+    tokio::time::sleep(Duration::from_secs(11)).await;
+    let title = used().await;
+    assert!(title <= 24 * MIB, "prefetch grew to {title}");
+    let (ready, _) = open_session(&client, request).await;
+    let id = ready["id"].as_str().unwrap();
+    let check = async |start: u64, end: u64| {
+        let mut response = client
+            .http
+            .get(client.media_url(id, "stream"))
+            .header("range", format!("bytes={start}-{}", end - 1))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status().as_u16(), 206);
+        let mut source = std::io::BufReader::new(std::fs::File::open(&movie).unwrap());
+        source.seek(SeekFrom::Start(start)).unwrap();
+        let mut expected = Vec::new();
+        let mut at = start;
+        while let Some(bytes) = response.chunk().await.unwrap() {
+            expected.resize(bytes.len(), 0);
+            source.read_exact(&mut expected).unwrap();
+            assert!(expected[..] == bytes[..], "corrupt range at {at}");
+            at += bytes.len() as u64;
+        }
+        assert_eq!(at, end);
+    };
+    check(0, LENGTH).await;
+    let watching = used().await;
+    assert!(
+        (192 * MIB..=224 * MIB).contains(&watching),
+        "after the movie: {watching}"
+    );
+    let rewind = Instant::now();
+    tokio::join!(
+        check(32 * MIB + 131, 34 * MIB),
+        check(56 * MIB, 58 * MIB + 29),
+        check(246 * MIB, 248 * MIB)
+    );
+    eprintln!(
+        "title: {title}, watching: {watching}, concurrent seeks: {:?}",
+        rewind.elapsed()
+    );
+    assert!(used().await <= 224 * MIB);
+    client
+        .json(reqwest::Method::DELETE, &format!("/v1/sessions/{id}"), None)
+        .await;
+    wait_until("idle window was released", async || used().await < 32 * MIB).await;
+
+    let hash = torrent.magnet.rsplit(':').next().unwrap();
+    let bits = std::fs::read(core_root.join("piece-state").join(format!("{hash}.bitv"))).unwrap();
+    let mut source = std::fs::File::open(&movie).unwrap();
+    let mut saved = std::fs::File::open(core_root.join("downloads").join(name)).unwrap();
+    let mut expected = vec![0u8; PIECE_BYTES as usize];
+    let mut actual = expected.clone();
+    let mut kept = 0;
+    for i in 0..(LENGTH / PIECE_BYTES as u64) as usize {
+        if bits[i / 8] & (128 >> (i % 8)) == 0 {
+            continue;
+        }
+        let offset = SeekFrom::Start(i as u64 * PIECE_BYTES as u64);
+        source.seek(offset).unwrap();
+        saved.seek(offset).unwrap();
+        source.read_exact(&mut expected).unwrap();
+        saved.read_exact(&mut actual).unwrap();
+        assert!(actual == expected, "piece {i} incorrectly marked durable");
+        kept += PIECE_BYTES as u64;
+    }
+    assert!((24 * MIB..=32 * MIB).contains(&kept), "retained {kept}");
+    eprintln!("released: {} bytes, verified: {kept}", used().await);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Exercise real Matroska packets, selection, authenticated transport and a
+/// seek through a session. The first English stream is deliberately forced.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn embedded_subtitles_follow_the_playing_file() {
+    let Some(ffmpeg) = ffmpeg() else { return };
+    let root = std::env::temp_dir().join(format!("cubo-captions-{}", uuid::Uuid::new_v4()));
+    let seed_root = root.join("seed");
+    std::fs::create_dir_all(&seed_root).unwrap();
+    let movie = seed_root.join("Movie.mkv");
+    let subtitles = root.join("dialogue.srt");
+    std::fs::write(&subtitles, "1\n00:00:01,500 --> 00:00:03,750\nHello, world!\n\n2\n00:00:49,250 --> 00:00:51,500\nAfter a seek.\n").unwrap();
+    let status = std::process::Command::new(ffmpeg)
+        .args(["-v", "error", "-i"])
+        .arg(
+            fixture_mkv(FixtureSpec {
+                seconds: 60,
+                ..FixtureSpec::default()
+            })
+            .unwrap(),
+        )
+        .arg("-i")
+        .arg(&subtitles)
+        .args(["-map", "0", "-map", "1", "-map", "1", "-map", "1"])
+        .args([
+            "-c",
+            "copy",
+            "-c:s:2",
+            "ass",
+            "-metadata:s:s",
+            "language=eng",
+        ])
+        .args([
+            "-disposition:s:0",
+            "forced+default",
+            "-disposition:s:1",
+            "hearing_impaired",
+        ])
+        .args(["-disposition:s:2", "0"])
+        .arg(&movie)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let seeder = loopback_seeder(&seed_root).await;
+    let torrent = seed(&seeder, &movie, "Movie.mkv", 100_000).await;
+    let peer = seeder.listen_addr().unwrap();
+    let core = spawn_test_core(&root.join("core"), 1024 * 1024 * 1024).await;
+    let client = Client::new(&core);
+    let (ready, _) = open_session(
+        &client,
+        json!({ "magnet": torrent.magnet, "peers": [peer] }),
+    )
+    .await;
+    let id = ready["id"].as_str().unwrap();
+    let tracks = ready["embeddedSubtitles"]
+        .as_array()
+        .expect("embedded subtitles");
+    assert_eq!(tracks.len(), 2, "{tracks:?}");
+    assert_eq!(tracks[0]["language"], "en");
+    assert_eq!(tracks[0]["hearingImpaired"], false);
+    assert_eq!(tracks[1]["hearingImpaired"], true);
+    let path = format!("/v1/sessions/{id}/subtitles");
+    for track in tracks {
+        let number = track["number"].as_u64().unwrap();
+        for (position, expected_start, expected) in
+            [(0, 1.5, "Hello, world!"), (50, 49.25, "After a seek.")]
+        {
+            let url = format!("{path}/{number}?positionSeconds={position}");
+            wait_until("verified subtitle window", async || {
+                let (status, window) = client.json(reqwest::Method::GET, &url, None).await;
+                assert_eq!(status, 200, "{window}");
+                let Some(cue) = window["cues"].get(0) else { return false };
+                assert_eq!(cue["text"], expected);
+                assert!(
+                    (cue["start"].as_f64().unwrap() - expected_start).abs() < 0.05,
+                    "{cue}"
+                );
+                assert!(
+                    (cue["end"].as_f64().unwrap() - expected_start - 2.25).abs() < 0.05,
+                    "{cue}"
+                );
+                assert_eq!(window["cues"].as_array().unwrap().len(), 1);
+                true
+            })
+            .await;
+        }
+    }
+    assert_eq!(
+        client
+            .json(
+                reqwest::Method::GET,
+                &format!("{path}/99?positionSeconds=0"),
+                None
+            )
+            .await
+            .0,
+        404
+    );
+    assert_eq!(
+        client
+            .json(
+                reqwest::Method::GET,
+                &format!("{path}/1?positionSeconds=-1"),
+                None
+            )
+            .await
+            .0,
+        400
+    );
+    client
+        .json(reqwest::Method::DELETE, &format!("/v1/sessions/{id}"), None)
+        .await;
+    let _ = std::fs::remove_dir_all(root);
 }

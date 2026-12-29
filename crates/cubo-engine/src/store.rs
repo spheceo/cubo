@@ -5,7 +5,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
-const DEFAULT_CACHE_BYTES: u64 = 10 * 1024 * 1024 * 1024;
+const DEFAULT_CACHE_BYTES: u64 = 1024 * 1024 * 1024;
 const MAX_HISTORY_ITEMS: usize = 500;
 /// Playback progress ticks arrive every few seconds; the state file is
 /// rewritten at most this often, with a trailing flush for the final tick.
@@ -477,12 +477,19 @@ impl CoreStore {
 
     /// The torrent engine no longer manages this source; its files stay.
     pub async fn forget_torrent_id(&self, info_hash: &str) -> Result<(), String> {
-        let _writer = self.persist_lock.lock().await;
-        let mut data = self.data.lock().await;
-        for entry in data.cache_entries.iter_mut().filter(|entry| entry.info_hash == info_hash) {
-            entry.torrent_id = None;
+        {
+            let mut data = self.data.lock().await;
+            for entry in data
+                .cache_entries
+                .iter_mut()
+                .filter(|entry| entry.info_hash == info_hash)
+            {
+                entry.torrent_id = None;
+            }
         }
-        self.persist_locked(data).await
+        // IDs are process-local and cleared on every restart. Releasing
+        // many idle torrents needs only one trailing state-file write.
+        self.persist_throttled().await
     }
 
     /// After a restart: torrent ids belonged to the previous process, so

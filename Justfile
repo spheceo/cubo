@@ -61,6 +61,10 @@ test:
 soak:
     cargo test -p cubo-engine --release playback_soak -- --ignored --nocapture
 
+# Unix storage regression with a local seeder, rolling reads and rewinds
+soak-window:
+    cargo test -p cubo-engine --release rolling_playback_window -- --ignored --nocapture
+
 # Benchmark MKV and MP4 startup, resume and reopening after a Core restart
 bench-startup:
     cargo test -p cubo-engine --release startup_bench -- --ignored --nocapture

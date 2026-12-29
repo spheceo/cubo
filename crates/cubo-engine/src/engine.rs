@@ -11,7 +11,7 @@ use axum::body::{to_bytes, Body, Bytes};
 use axum::extract::ws::{Message as AxumMessage, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, FromRequestParts, Path, Query, State};
 use axum::http::header::{
-    ACCEPT_RANGES, AUTHORIZATION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, RANGE,
+    ACCEPT_RANGES, AUTHORIZATION, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, RANGE,
 };
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
@@ -27,6 +27,7 @@ use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::net::TcpListener;
 use tokio::sync::{Mutex, OnceCell, RwLock};
+use tokio_util::io::ReaderStream;
 use tokio_tungstenite::tungstenite::Message as TungsteniteMessage;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::trace::TraceLayer;
@@ -59,6 +60,17 @@ pub const DEV_CORE_PORT: u16 = 8764;
 pub const CORE_PORT: u16 = if cfg!(debug_assertions) { DEV_CORE_PORT } else { PROD_CORE_PORT };
 /// Where the other kind of Core would be, working on the same data folder.
 const OTHER_CORE_PORT: u16 = if cfg!(debug_assertions) { PROD_CORE_PORT } else { DEV_CORE_PORT };
+
+/// Each Core cleans up its own stale HLS jobs at startup. The installed
+/// Core keeps the original path, including when it predates this split.
+fn session_folder(port: u16) -> &'static str {
+    if port == DEV_CORE_PORT {
+        "sessions-dev"
+    } else {
+        "sessions"
+    }
+}
+
 /// Persist often starts at login before Tailscale has an address. Retry soon,
 /// then keep polling so a later connect still gets :8765 on the tailnet IP.
 const TAILSCALE_REBIND_FIRST: Duration = Duration::from_secs(2);
@@ -240,7 +252,7 @@ pub async fn start(download_dir: PathBuf) -> Result<u16, String> {
             let sessions_dir = state_path
                 .parent()
                 .unwrap_or(std::path::Path::new("."))
-                .join("sessions");
+                .join(session_folder(bridge_port));
             let sessions = SessionManager::new(
                 session.clone(),
                 rqbit_port,
@@ -763,6 +775,7 @@ fn bridge_router(state: BridgeState) -> Router {
         .route("/v1/sessions/{id}/heartbeat", post(session_heartbeat))
         .route("/v1/sessions/{id}/close", post(close_session_beacon))
         .route("/v1/sessions/{id}/subtitle-sync", post(session_subtitle_sync))
+        .route("/v1/sessions/{id}/subtitles/{track}", get(session_subtitles))
         .route("/v1/sessions/{id}/stream", get(session_stream))
         .route("/v1/sessions/{id}/hls/{file}", get(session_hls))
         .route("/v1/preview", post(create_preview_clip))
@@ -1278,7 +1291,7 @@ async fn cache_status(State(state): State<BridgeState>, headers: HeaderMap) -> R
     let free_bytes = system::volume_free_bytes(&download_dir);
     let tight = cache::disk_is_tight(free_bytes);
     state.disk_pressure.store(tight, Ordering::Release);
-    match cache_size(download_dir.clone()).await {
+    match cache_size(&state.sessions, download_dir.clone()).await {
         Ok(used_bytes) => Json(json!({
             "usedBytes": used_bytes,
             "maxBytes": snapshot.cache.max_bytes,
@@ -1363,8 +1376,10 @@ async fn clear_cache(State(state): State<BridgeState>, headers: HeaderMap) -> Re
 /// Deletes every torrent rqbit still knows, drops the cache index, and wipes
 /// `download_dir`. Used by explicit clear and by a directory swap.
 async fn empty_cache(state: &BridgeState, download_dir: &std::path::Path) -> Result<(), String> {
+    state.previews.clear().await?;
     state.sessions.close_all().await;
     state.sessions.clear_metadata();
+    state.subtitle_matches.lock().await.clear();
     state.catalog.clear();
     state.transcode.clear_cache().await;
     delete_all_torrents(state).await?;
@@ -1372,7 +1387,7 @@ async fn empty_cache(state: &BridgeState, download_dir: &std::path::Path) -> Res
     tokio::task::spawn_blocking(move || wipe_dir_contents(&download_path))
         .await
         .map_err(|error| error.to_string())??;
-    if cache_size(download_dir.to_path_buf()).await? != 0 {
+    if cache_size(&state.sessions, download_dir.to_path_buf()).await? != 0 {
         return Err("Some video files could not be cleared. Please try again.".into());
     }
     state.store.clear_cache_entries().await?;
@@ -1469,7 +1484,7 @@ async fn remove_entry_files(
 
 /// After a torrent drop, wipe that title's top-level folder (or file) if
 /// nothing still in the index lives there. rqbit delete can leave sparse
-/// siblings that `metadata.len()` still counts against the 10 GB cap.
+/// siblings that `metadata.len()` still counts against the cache cap.
 async fn remove_deleted_torrent_trees(
     download_dir: &std::path::Path,
     deleted_files: &[String],
@@ -1589,6 +1604,7 @@ async fn cache_maintenance_loop(state: BridgeState) {
     loop {
         tokio::time::sleep(Duration::from_secs(5)).await;
         if tokio::time::Instant::now() >= trim_at {
+            state.previews.enforce_cache_limit(None).await;
             trim_settled(&state, store::now_millis()).await;
             trim_at = tokio::time::Instant::now() + TRIM_EVERY;
         }
@@ -1644,9 +1660,13 @@ async fn enforce_cache_limit(state: &BridgeState) -> Result<(), String> {
     let mut tight = cache::disk_is_tight(free_bytes);
     state.disk_pressure.store(tight, Ordering::Release);
 
-    let mut used_bytes = cache_size(download_dir.clone()).await?;
+    let mut used_bytes = cache_size(&state.sessions, download_dir.clone()).await?;
     let over_budget = used_bytes > snapshot.cache.max_bytes;
     if !over_budget && !tight {
+        state
+            .sessions
+            .release_idle_handles(&snapshot.cache_entries)
+            .await;
         return Ok(());
     }
 
@@ -1664,6 +1684,7 @@ async fn enforce_cache_limit(state: &BridgeState) -> Result<(), String> {
     };
     let mut critical = cache::disk_is_critical(free_bytes);
     let mut deleted_files: Vec<String> = Vec::new();
+    let mut eviction_guards = Vec::new();
     let mut entries = snapshot.cache_entries;
     entries.sort_by_key(|entry| (is_unfinished(entry), entry.last_accessed_at));
 
@@ -1688,7 +1709,7 @@ async fn enforce_cache_limit(state: &BridgeState) -> Result<(), String> {
             })
             .await;
         if freed > 0 {
-            used_bytes = cache_size(download_dir.clone()).await?;
+            used_bytes = cache_size(&state.sessions, download_dir.clone()).await?;
             let free_bytes = system::volume_free_bytes(&download_dir);
             tight = cache::disk_is_tight(free_bytes);
             critical = cache::disk_is_critical(free_bytes);
@@ -1699,19 +1720,21 @@ async fn enforce_cache_limit(state: &BridgeState) -> Result<(), String> {
         if used_bytes <= snapshot.cache.max_bytes && !tight {
             break;
         }
-        // Trimming may take long enough for playback to open another title.
-        if state.sessions.open_info_hashes().contains(&entry.info_hash) {
-            continue;
-        }
+        // Eviction and trimming must agree on reservations. A source
+        // skipped while handing off to the player must not be deleted
+        // in its entirety by the second pass.
         if is_unfinished(&entry) && used_bytes <= snapshot.cache.max_bytes && !critical {
             continue;
         }
+        let Some(guard) = state.sessions.reserve_eviction(&entry.info_hash).await else {
+            continue;
+        };
         // A trim detaches the torrent and clears its numeric id in the
         // store. The hash still identifies this entry throughout the pass.
         let id = &entry.info_hash;
         // Delete through rqbit when it still knows the torrent, and always
         // remove the recorded files — after a restart only the files exist.
-        if rqbit_delete(state, id).await.is_ok() {
+        if !guard.needs_rqbit_delete || rqbit_delete(state, id).await.is_ok() {
             tracing::info!(
                 target: "engine",
                 info_hash = %entry.info_hash,
@@ -1726,11 +1749,14 @@ async fn enforce_cache_limit(state: &BridgeState) -> Result<(), String> {
                 continue;
             }
             deleted_files.extend(entry.files.iter().cloned());
+            eviction_guards.push(guard);
             state.store.remove_cache_entry(id).await?;
-            used_bytes = cache_size(download_dir.clone()).await?;
+            used_bytes = cache_size(&state.sessions, download_dir.clone()).await?;
             let free_bytes = system::volume_free_bytes(&download_dir);
             tight = cache::disk_is_tight(free_bytes);
             critical = cache::disk_is_critical(free_bytes);
+        } else {
+            state.sessions.cancel_eviction(guard, id).await;
         }
     }
 
@@ -1740,8 +1766,9 @@ async fn enforce_cache_limit(state: &BridgeState) -> Result<(), String> {
         remove_deleted_torrent_trees(&download_dir, &deleted_files, &remaining).await;
         // Directory cleanup can remove sparse siblings. Reconcile from disk
         // instead of trusting estimated freed bytes.
-        used_bytes = cache_size(download_dir.clone()).await?;
+        used_bytes = cache_size(&state.sessions, download_dir.clone()).await?;
     }
+    drop(eviction_guards);
 
     if used_bytes <= snapshot.cache.max_bytes || state.sessions.has_live_sessions() {
         return Ok(());
@@ -1776,7 +1803,6 @@ async fn enforce_cache_limit(state: &BridgeState) -> Result<(), String> {
 /// pause when idle, so they cannot keep downloading or uploading in the
 /// background. Everything pauses when the disk is nearly full.
 async fn apply_download_window(state: &BridgeState) -> Result<(), String> {
-    let torrents = rqbit_list_torrents(state).await?;
     let download_dir = state.current_download_dir().await;
     let critical = cache::disk_is_critical(system::volume_free_bytes(&download_dir));
     if critical {
@@ -1785,14 +1811,7 @@ async fn apply_download_window(state: &BridgeState) -> Result<(), String> {
             "Cubo's cache disk is almost full. Free disk space before trying playback again.",
         );
     }
-    let live = state.sessions.live_torrent_ids();
-    for torrent in torrents {
-        if critical || !live.contains(&torrent) {
-            let _ = rqbit_pause(state, &torrent).await;
-        } else {
-            let _ = rqbit_start(state, &torrent).await;
-        }
-    }
+    state.sessions.apply_download_window(critical).await;
     Ok(())
 }
 
@@ -1871,58 +1890,21 @@ async fn delete_all_torrents(state: &BridgeState) -> Result<(), String> {
     }
 }
 
-async fn cache_size(download_dir: PathBuf) -> Result<u64, String> {
-    tokio::task::spawn_blocking(move || directory_size(&download_dir))
-        .await
-        .map_err(|error| error.to_string())?
-        .map_err(|error| error.to_string())
-}
-
-async fn rqbit_list_torrents(state: &BridgeState) -> Result<Vec<String>, String> {
-    let response = state
-        .client
-        .get(format!("http://127.0.0.1:{}/torrents", state.rqbit_port))
-        .send()
-        .await
-        .map_err(|error| error.to_string())?;
-    let list = response
-        .json::<TorrentListResponse>()
-        .await
-        .map_err(|error| error.to_string())?;
-    Ok(list
-        .torrents
-        .into_iter()
-        .map(|torrent| {
-            torrent
-                .id
-                .map(|value| value.to_string())
-                .unwrap_or(torrent.info_hash)
-        })
-        .collect())
-}
-
-async fn rqbit_pause(state: &BridgeState, id: &str) -> Result<(), String> {
-    rqbit_action(state, id, "pause").await
-}
-
-async fn rqbit_start(state: &BridgeState, id: &str) -> Result<(), String> {
-    rqbit_action(state, id, "start").await
-}
-
-async fn rqbit_action(state: &BridgeState, id: &str, action: &str) -> Result<(), String> {
-    let response = state
-        .client
-        .post(format!(
-            "http://127.0.0.1:{}/torrents/{id}/{action}",
-            state.rqbit_port
-        ))
-        .send()
-        .await
-        .map_err(|error| error.to_string())?;
-    if response.status().is_success() || response.status().as_u16() == 404 {
-        return Ok(());
-    }
-    Err(format!("rqbit {action} failed ({})", response.status()))
+async fn cache_size(sessions: &SessionManager, download_dir: PathBuf) -> Result<u64, String> {
+    let handles = sessions.managed_torrents();
+    tokio::task::spawn_blocking(move || {
+        // Anonymous playback files survive neither crashes nor process
+        // exit. They still occupy real blocks while watching.
+        let scratch: u64 = handles
+            .iter()
+            .filter_map(|handle| handle.stream_window_metadata())
+            .map(|meta| allocated_bytes(&meta))
+            .sum();
+        directory_size(&download_dir).map(|bytes| bytes.saturating_add(scratch))
+    })
+    .await
+    .map_err(|error| error.to_string())?
+    .map_err(|error| error.to_string())
 }
 
 fn directory_size(path: &std::path::Path) -> std::io::Result<u64> {
@@ -2689,6 +2671,37 @@ async fn session_heartbeat(
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct SubtitleQuery {
+    position_seconds: f64,
+}
+
+async fn session_subtitles(
+    State(state): State<BridgeState>,
+    Path((id, track)): Path<(String, u32)>,
+    headers: HeaderMap,
+    Query(query): Query<SubtitleQuery>,
+) -> Response {
+    if !is_authorized(&state, &headers) {
+        return unauthorized();
+    }
+    if !query.position_seconds.is_finite() || query.position_seconds < 0.0 {
+        return bridge_error(StatusCode::BAD_REQUEST, "invalid subtitle position".into());
+    }
+    let Some(session) = state.sessions.get(&id) else {
+        return bridge_error(StatusCode::NOT_FOUND, "playback session not found".into());
+    };
+    match tokio::task::spawn_blocking(move || session.subtitle_window(track, query.position_seconds)).await {
+        Ok(Some(window)) => ([(CACHE_CONTROL, "no-store")], Json(window)).into_response(),
+        Ok(None) => bridge_error(StatusCode::NOT_FOUND, "subtitle track not found".into()),
+        Err(_) => bridge_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "could not read subtitles".into(),
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct SubtitleSyncBody {
     position_seconds: f64,
     #[serde(default)]
@@ -2753,32 +2766,20 @@ async fn session_subtitle_sync(
         };
         let ranges = state.sessions.available_ranges(&session);
         let position = body.position_seconds;
-        let covering = ranges
+        let minimum = crate::subtitle_sync::MIN_WINDOW_SECONDS as f64;
+        let Some((range_start, range_end)) = ranges
             .iter()
             .copied()
-            .filter(|(start, end)| end - start >= 12.0)
-            .find(|(start, end)| position >= *start && position <= *end);
-        let Some((range_start, range_end)) = covering.or_else(|| {
-            ranges
-                .iter()
-                .copied()
-                .filter(|(start, end)| end - start >= 12.0)
-                .filter(|(start, _)| *start >= position && *start - position <= 15.0)
-                .min_by(|left, right| left.0.total_cmp(&right.0))
-        }) else {
+            .find(|(start, end)| position >= *start && position <= *end && end - start >= minimum)
+        else {
             return StatusCode::NO_CONTENT.into_response();
         };
-        let mut window_start = (position - 15.0).max(range_start);
+        let window_start = (position - 15.0).min(range_end - 75.0).max(range_start);
         let window_end = (window_start + 75.0).min(range_end);
-        if window_end - window_start < 12.0 {
-            window_start = (window_end - 75.0).max(range_start);
-        }
-        if window_end - window_start < 12.0 {
-            return StatusCode::NO_CONTENT.into_response();
-        }
         crate::subtitle_sync::extract_pcm_from_direct(
             ffmpeg,
             &stream_url,
+            session.audio_index(),
             window_start,
             window_end - window_start,
         )
@@ -2797,7 +2798,9 @@ async fn session_subtitle_sync(
             return StatusCode::NO_CONTENT.into_response();
         }
     };
-    if pcm.len() < crate::subtitle_sync::SAMPLE_RATE as usize * 10 {
+    if pcm.len()
+        < crate::subtitle_sync::SAMPLE_RATE as usize * crate::subtitle_sync::MIN_WINDOW_SECONDS
+    {
         tracing::info!(
             target: "subtitle-sync",
             session = %id,
@@ -2855,7 +2858,11 @@ async fn session_subtitle_sync(
         if let Err(error) = state
             .store
             .save_subtitle_sync(
-                format!("{info_hash}:{file_index}:{}", matched.track_id),
+                format!(
+                    "{info_hash}:{file_index}:{:?}:{}",
+                    session.audio_index(),
+                    matched.track_id
+                ),
                 matched.track_id.clone(),
                 matched.offset_seconds,
             )
@@ -2880,7 +2887,13 @@ async fn create_preview_clip(
     if !is_authorized(&state, &headers) {
         return unauthorized();
     }
-    if body.background && state.is_playback_active() {
+    if body.sources.is_empty() {
+        return match state.previews.cached(&body.cache_key).await {
+            Some(hit) => Json(hit).into_response(),
+            None => StatusCode::NO_CONTENT.into_response(),
+        };
+    }
+    if state.cache_swap.try_read().is_err() || (body.background && state.is_playback_active()) {
         return StatusCode::NO_CONTENT.into_response();
     }
     let download_dir = state.current_download_dir().await;
@@ -2991,9 +3004,6 @@ async fn serve_preview_clip(
     } else {
         end.saturating_sub(start).saturating_add(1)
     };
-    let Ok(length_usize) = usize::try_from(length) else {
-        return bridge_error(StatusCode::INTERNAL_SERVER_ERROR, "preview clip is too large".into());
-    };
     let mut file = match tokio::fs::File::open(&path).await {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -3008,24 +3018,25 @@ async fn serve_preview_clip(
             return bridge_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string());
         }
     }
-    let mut bytes = vec![0; length_usize];
-    if let Err(error) = file.read_exact(&mut bytes).await {
-        return bridge_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string());
-    }
-
     let status = if partial { StatusCode::PARTIAL_CONTENT } else { StatusCode::OK };
     let mut response = Response::builder()
         .status(status)
         .header(CONTENT_TYPE, "video/mp4")
         .header(ACCEPT_RANGES, "bytes")
         .header(CONTENT_LENGTH, length.to_string())
-        .header("cache-control", "private, max-age=31536000, immutable");
+        .header(CACHE_CONTROL, "no-store");
     if partial {
         response = response.header(CONTENT_RANGE, format!("bytes {start}-{end}/{len}"));
     }
     response
-        .body(Body::from(bytes))
+        .body(media_body(file, length))
         .unwrap_or_else(|error| bridge_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))
+}
+
+/// Backpressure from a slow device stays in the file. Each viewer only
+/// needs a small read buffer, regardless of the size of the clip or segment.
+fn media_body(file: tokio::fs::File, length: u64) -> Body {
+    Body::from_stream(ReaderStream::with_capacity(file.take(length), 64 * 1024))
 }
 
 /// Direct play: ranged bytes of the session's file.
@@ -3117,12 +3128,13 @@ async fn session_hls(
 
     let result = if file == "init.mp4" {
         remuxer.init_segment(Duration::from_secs(60)).await
+            .map(|bytes| (bytes.len() as u64, Body::from(bytes)))
     } else if let Some(index) = file
         .strip_suffix(".m4s")
         .and_then(|number| number.parse::<usize>().ok())
     {
         let asked = Instant::now();
-        let result = remuxer.segment(index, Duration::from_secs(55)).await;
+        let result = remuxer.open_segment(index, Duration::from_secs(55)).await;
         if result.is_ok() {
             session.note_media_served();
         }
@@ -3139,7 +3151,14 @@ async fn session_hls(
                 "segment request slow or failed"
             );
         }
-        result
+        match result {
+            Ok(file) => file
+                .metadata()
+                .await
+                .map(|meta| (meta.len(), media_body(file, meta.len())))
+                .map_err(|error| RemuxError::Failed(error.to_string())),
+            Err(error) => Err(error),
+        }
     } else {
         return bridge_error(StatusCode::NOT_FOUND, "unknown playlist file".into());
     };
@@ -3147,15 +3166,16 @@ async fn session_hls(
         // A segment URL always names the same stretch of the movie, so
         // short-lived browser caching is safe (unlike the legacy pipeline,
         // where restarts reused names for different content).
-        Ok(bytes) => (
+        Ok((length, body)) => (
             [
-                (CONTENT_TYPE, "video/mp4"),
+                (CONTENT_TYPE, HeaderValue::from_static("video/mp4")),
+                (CONTENT_LENGTH, HeaderValue::from(length)),
                 (
                     HeaderName::from_static("cache-control"),
-                    "private, max-age=600",
+                    HeaderValue::from_static("no-store"),
                 ),
             ],
-            bytes,
+            body,
         )
             .into_response(),
         Err(RemuxError::TimedOut) => bridge_error(
@@ -3509,6 +3529,8 @@ mod tests {
     fn each_build_has_its_own_fixed_slot() {
         assert_eq!(PROD_CORE_PORT, 8765);
         assert_eq!(DEV_CORE_PORT, 8764);
+        assert_eq!(session_folder(PROD_CORE_PORT), "sessions");
+        assert_ne!(session_folder(DEV_CORE_PORT), session_folder(PROD_CORE_PORT));
         assert_eq!(CORE_PORT, if cfg!(debug_assertions) { DEV_CORE_PORT } else { PROD_CORE_PORT });
     }
 
@@ -3737,6 +3759,11 @@ mod tests {
             .await
             .expect("unauthorized response");
         assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+
+        let subtitles_url =
+            format!("{base_url}/v1/sessions/missing/subtitles/2?positionSeconds=12");
+        let response = client.get(subtitles_url).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
 
         let sync_body = json!({ "positionSeconds": 12.0, "candidates": [] });
         for request in [

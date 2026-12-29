@@ -61,8 +61,11 @@ English dub. The prompt only appears when an English-audio source exists
 - The choice drives ranking (dub mode prefers named English audio such as
   "GER-ENG", then 🇬🇧 flags that subtitles don't explain, then unlabelled
   DUAL/MULTI releases) and is sent to Core as `audioLanguage`.
-- Core plays that track, or falls back to the default track (never the
-  English preference) when the file lacks it.
+- Core chooses the requested language first. Among matching tracks,
+  prefer regular dialogue over commentary and audio description, then
+  use the default disposition. When the requested language is absent,
+  prefer the default regular track. Subtitle sync follows the selected
+  audio stream for both direct and remuxed media.
 - In dub mode, a ready file without English is held back while the other
   sources race. It only plays, with a notice, if none of them has English,
   and it is never remembered as that episode's source.
@@ -74,7 +77,6 @@ English dub. The prompt only appears when an English-audio source exists
 
 ## Open work
 
-Release names cannot identify every signed video or described audio track.
-Check track titles and dispositions when choosing between tracks in the
-same language. Original-language mode also needs a check for files whose
-tagged audio tracks omit the native language.
+Release names and stream metadata cannot identify every signed video or
+described audio track. Original-language mode still needs checking on
+files whose tagged audio tracks omit the native language.

@@ -29,8 +29,8 @@ import {
 } from '@/lib/local-engine';
 
 const GIGABYTE = 1024 ** 3;
-const CACHE_OPTIONS = [10, 25, 50, 100, 250];
-const RECOMMENDED_CACHE_GB = 10;
+const CACHE_OPTIONS = [1, 2, 5, 10, 25, 50, 100, 250];
+const RECOMMENDED_CACHE_GB = 1;
 
 type CoreTab = 'connection' | 'storage' | 'system';
 

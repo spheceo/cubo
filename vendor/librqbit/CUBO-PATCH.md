@@ -34,5 +34,22 @@ For streaming, which upstream leaves to one peer per piece:
 - The incoming listener handles failed handshakes instead of leaving the
   others unanswered until the next connection.
 
+Cubo's `FilesystemStorageFactory::for_streaming` opts into bounded reads.
+Leave normal downloads and seeders on the general scheduler.
+
+- Requests follow open readers (16 MiB each, 8 MiB urgent). Keep idle
+  peers available between requests without downloading the remaining file.
+  Release the piece tracker before looking up peers after file selection
+  changes. A peer requester can hold the peer lock while taking the tracker.
+- `storage/filesystem/window.rs` assigns whole pieces to temporary slots
+  before writing and makes them readable only after verification. Invalidate
+  the previous occupant before reusing a slot. Check ownership under the
+  slot lock during reads, including uploads. A lost piece makes a stream
+  wait again. `read_verified` allows caption reads without adding demand.
+- `bitv.rs` masks temporary pieces from every snapshot. Only promote a
+  piece after writing the whole piece to its durable location. On pause
+  release the window, clear the corresponding have bits and flush the last
+  partial batch. See [storage](../../docs/storage.md) and `just soak-window`.
+
 When upgrading rqbit, port these extensions and run the workspace tests and
 the local-swarm playback soak (`just soak`).

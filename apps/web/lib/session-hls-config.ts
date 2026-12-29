@@ -14,8 +14,11 @@ export function sessionHlsConfig(startPosition: number): Partial<HlsConfig> {
     startPosition: startPosition > 1 ? startPosition : 0,
     lowLatencyMode: false,
     maxBufferLength: MAX_FORWARD_SECONDS,
-    maxMaxBufferLength: 120,
+    maxMaxBufferLength: MAX_FORWARD_SECONDS,
+    maxBufferSize: FORWARD_BUFFER_BYTES,
     backBufferLength: MAX_BACK_SECONDS,
+    // A rewind can strand a disconnected range far ahead of the viewer.
+    frontBufferFlushThreshold: MAX_FORWARD_SECONDS,
     fragLoadPolicy: {
       default: {
         maxTimeToFirstByteMs: SEGMENT_WAIT_MS,
@@ -27,17 +30,17 @@ export function sessionHlsConfig(startPosition: number): Partial<HlsConfig> {
   };
 }
 
-/** A browser refuses appends once a SourceBuffer holds about this much
- *  (Chrome caps video at 150 MB), so the buffer goals are budgeted in bytes:
- *  the forward and back buffers together stay under that cap. */
-const FORWARD_BUFFER_BYTES = 90 * 1024 * 1024;
-const BACK_BUFFER_BYTES = 30 * 1024 * 1024;
-const MAX_FORWARD_SECONDS = 60;
-const MAX_BACK_SECONDS = 90;
+// Core already has converted media on disk for the next minute and
+// recent rewinds. Keep the browser's second copy smaller and leave room
+// for decoding, the worker and a segment in flight during a seek.
+const FORWARD_BUFFER_BYTES = 56 * 1024 * 1024;
+const BACK_BUFFER_BYTES = 16 * 1024 * 1024;
+const MAX_FORWARD_SECONDS = 32;
+const MAX_BACK_SECONDS = 24;
 /** More than one whole segment (~8 s) ahead, so the next one always loads
  *  while the current one plays. */
 const MIN_FORWARD_SECONDS = 12;
-const MIN_BACK_SECONDS = 10;
+const MIN_BACK_SECONDS = 5;
 /** Fragments whose byte rate is remembered; the peak sizes the buffer so a
  *  busy scene does not overflow it. */
 const RATE_WINDOW = 6;

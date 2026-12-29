@@ -30,7 +30,9 @@ peer listener follows the same split (48765 / 48764, falling back to a free
 port only if another app holds it). The Vite app on :4200 checks 8764 first
 and falls back to 8765; it prefers the Core whose `webUrl` is the page
 itself (debug builds advertise `http://127.0.0.1:4200`). Pages served by a
-Core talk to that Core.
+Core talk to that Core. Each build clears its own abandoned HLS jobs on
+startup. The installed Core uses `sessions/` and development uses
+`sessions-dev/`, so starting one preserves playback on the other.
 
 ## Task runner
 
@@ -54,6 +56,10 @@ lists recipes. `just dev` starts Cubo Core (`cargo run -p cubo-cli -- serve
   See `source_race_bench.rs` for the simulated peer settings.
 - `just soak` — playback soak against a local swarm (slow; run after
   touching sessions, the remuxer, or rqbit)
+- `just soak-window` on Unix verifies every byte of a synthetic file larger
+  than the streaming window, concurrent seeks and the saved piece map
+  after pause. See [playback measurements](playback-measurements.md)
+  for the workloads and how to interpret startup and memory results.
 
 ## Debugging production playback
 

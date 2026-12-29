@@ -1,10 +1,9 @@
 /**
  * Warms the source a viewer is about to play (the next episode near the end
  * of this one, the title page they are looking at) so its playback session
- * starts in about a second. Picks exactly what the watch screen would pick:
- * the remembered source when it is still eligible, else the top of the same
- * ranking. Core fetches only metadata and the file header, then parks the
- * torrent, so a wrong guess costs a few megabytes.
+ * can reuse the same choice and probe. Title pages warm a small opening
+ * or resume range. A named playing session can request a longer opening
+ * for the next episode so a recap seek lands in buffered data.
  */
 import type { LibraryItem, MediaType, Stream } from '@cubo/core';
 import { buildMagnet, prefetchSource, type LocalEngineConnection } from './local-engine';
@@ -13,12 +12,14 @@ import { loadPlayhead, playheadOf, resumeForSource, resumeSeconds } from './play
 import { supportsHevcRemux } from './media-compatibility';
 import { loadShowSource, loadSource, preferContinuity, preferSource } from './source-affinity';
 import { fetchStreams } from './stream-cache';
-import { isAutomaticSource, rankStreams, type AudioTarget } from './stream-select';
+import { isAutomaticSource, qualityRank, rankStreams, type AudioTarget } from './stream-select';
 import { savedAudioTarget } from './audio-choice';
+import { onCacheClear } from './cache-events';
 
 /** One warm-up per title per window: page revisits and re-renders are free. */
 const PREFETCH_TTL_MS = 10 * 60_000;
 const recent = new Map<string, number>();
+if (typeof window !== 'undefined') onCacheClear(() => recent.clear());
 
 export interface PrefetchTarget {
   mediaType: MediaType;
@@ -36,6 +37,8 @@ export interface PrefetchTarget {
   /** The library's row for this very title or episode: if it was left
    *  part-way, that is where the warm-up fetches. */
   watched?: LibraryItem | null;
+  /** A viewer near the credits is about to continue with this episode. */
+  nextForSession?: string;
 }
 
 /** Automatic playback order for a title: eligible sources best first, the
@@ -78,30 +81,40 @@ export async function prefetchTitle(
 ): Promise<void> {
   if (!connection?.sessions || !target.imdbId) return;
   const key = playbackKey(target.mediaType, target.mediaId, target.season, target.episode);
+  const local = loadPlayhead(key);
+  const resume = resumeSeconds(local, target.watched ? playheadOf(target.watched) : null);
+  const audio = target.audio === undefined
+    ? savedAudioTarget(target.mediaType, target.mediaId, target.originalLanguage)
+    : target.audio;
+  const continuity = target.mediaType === 'tv' ? loadShowSource(target.mediaId) : null;
+  const saved = loadSource(key);
+  const cacheKey = JSON.stringify([connection.baseUrl, key, audio, Math.floor(resume / 30),
+    saved?.infoHash, saved?.fileIdx, target.nextForSession]);
   const now = Date.now();
-  if ((recent.get(key) ?? 0) > now - PREFETCH_TTL_MS) return;
-  recent.set(key, now);
+  if ((recent.get(cacheKey) ?? 0) > now - PREFETCH_TTL_MS) return;
+  recent.set(cacheKey, now);
+  if (recent.size > 48) recent.delete(recent.keys().next().value!);
 
-  const found = await fetchStreams(
+  const rank = (found: Stream[]) => rankForPlayback(found, saved, connection, { ...target, audio, continuity })[0];
+  const found = fetchStreams(
     target.mediaType,
     target.imdbId,
     target.season ?? undefined,
     target.episode ?? undefined,
   ).catch(() => [] as Stream[]);
-  const audio = target.audio === undefined
-    ? savedAudioTarget(target.mediaType, target.mediaId, target.originalLanguage)
-    : target.audio;
-  const continuity = target.mediaType === 'tv' ? loadShowSource(target.mediaId) : null;
-  const choice = rankForPlayback(found, loadSource(key), connection, { ...target, audio, continuity })[0];
-  if (!choice) return;
-  const local = loadPlayhead(key);
-  const resume = resumeSeconds(local, target.watched ? playheadOf(target.watched) : null);
-  prefetchSource(connection, {
+  // Just like Play, start a remembered top-tier source immediately while
+  // refreshing alternatives for the race in parallel.
+  const early = saved && qualityRank(saved) === 0 ? rank([]) : null;
+  const choice = early ?? rank(await found);
+  if (recent.get(cacheKey) !== now) return;
+  const accepted = choice && await prefetchSource(connection, {
     magnet: buildMagnet(choice),
     mediaKey: key,
     title: target.title,
     fileIndex: choice.fileIdx ?? null,
     hevc: supportsHevcRemux(),
     resumeSeconds: resumeForSource(resume, local?.infoHash, choice.infoHash),
+    nextForSession: target.nextForSession,
   });
+  if (!accepted && recent.get(cacheKey) === now) recent.delete(cacheKey);
 }

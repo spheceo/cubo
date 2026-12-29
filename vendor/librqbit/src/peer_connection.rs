@@ -34,6 +34,11 @@ use crate::{
 };
 
 pub trait PeerConnectionHandler {
+    /// A streaming peer can be deliberately idle between windows. It owes
+    /// us no data, so silence during that time is not a failed request.
+    fn idle_between_reads(&self) -> bool {
+        false
+    }
     fn on_connected(&self, _connection_time: Duration) {}
     fn should_send_bitfield(&self) -> bool;
     fn serialize_bitfield_message_to_buf(&self, buf: &mut [u8]) -> anyhow::Result<usize>;
@@ -469,8 +474,15 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
         };
 
         let reader = async move {
+            let mut last_message = Instant::now();
             loop {
-                let message = read_buf.read_message(&mut read, rwtimeout).await?;
+                let message = match read_buf.read_message(&mut read, rwtimeout).await {
+                    Err(Error::Timeout(_))
+                        if last_message.elapsed() < Duration::from_secs(130)
+                            && self.handler.idle_between_reads() => continue,
+                    other => other?,
+                };
+                last_message = Instant::now();
                 trace!("received: {:?}", &message);
 
                 tokio::task::yield_now().await;

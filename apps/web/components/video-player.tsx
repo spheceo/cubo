@@ -28,6 +28,7 @@ import {
 import { cancelAutoplayUnmute, playInBackground } from '@/lib/background-playback';
 import { loadAutoPlayNextPref, saveAutoPlayNextPref } from '@/lib/auto-next-prefs';
 import { approachToward, countdownRate } from '@/lib/pointer-intent';
+import { reachedEpisodeEnd } from '@/lib/next-episode';
 import { loadAutoSkipIntroPref, saveAutoSkipIntroPref } from '@/lib/intro-skip-prefs';
 import {
   loadSectionPrefs,
@@ -38,7 +39,8 @@ import {
   type SectionPrefs,
 } from '@/lib/section-prefs';
 import { logoUrl } from '@cubo/core';
-import { findActiveCue, loadSubtitleCues, rescaleSubtitleCues, type SubtitleCue } from '@/lib/subtitles';
+import { watchSubtitleWindow, type LoadSubtitleWindow } from '@/lib/subtitle-window';
+import { cueLookup, loadSubtitleCues, rescaleSubtitleCues, type SubtitleCue } from '@/lib/subtitles';
 import { LogoLoader } from './logo-loader';
 import { PlayerSettings } from './player-settings';
 import { isAdvancingPlayback } from '@/lib/player-readiness';
@@ -124,11 +126,11 @@ const BUFFER_ERROR_REPORT_MS = 5_000;
 
 export type PlayerSubtitle = {
   id: string;
-  src: string;
   language: string;
   label: string;
   fps?: number;
-};
+  hashMatch?: boolean;
+} & ({ src: string; loadWindow?: never } | { src?: never; loadWindow: LoadSubtitleWindow });
 
 export type SubtitleSyncState = 'idle' | 'syncing' | 'synced' | 'failed';
 
@@ -143,6 +145,7 @@ export function VideoPlayer({
   backHref,
   onBack,
   onPickSubtitle,
+  onSubtitleUnavailable,
   onEnableCaptions,
   captionSize = 'medium',
   onPickCaptionSize,
@@ -159,6 +162,7 @@ export function VideoPlayer({
   onPlaybackProgress,
   onSeekIntent,
   onPlaying,
+  onUserPauseChange,
   onError,
   onStall,
   onBufferError,
@@ -227,6 +231,7 @@ export function VideoPlayer({
   /** History-back navigation; falls back to `backHref` when absent. */
   onBack?: () => void;
   onPickSubtitle: (id: string | null) => void;
+  onSubtitleUnavailable?: (id: string) => void;
   /** Enables captions using the viewer's saved language preference.
    *  Falls back to the first track when not provided. */
   onEnableCaptions?: () => void;
@@ -255,6 +260,7 @@ export function VideoPlayer({
    *  media itself (as opposed to loading it). */
   onError: (failure?: PlayerFailure) => void;
   onPlaying?: () => void;
+  onUserPauseChange?: (paused: boolean) => void;
   /** A mid-playback buffering pause ended (not startup, seeks or pauses).
    *  `buffer` is the player's state as it began. */
   onStall?: (stall: { positionSeconds: number; durationMs: number; buffer: BufferDiagnostics }) => void;
@@ -360,6 +366,7 @@ export function VideoPlayer({
   const [waiting, setWaiting] = useState(true);
   const [blocked, setBlocked] = useState(false);
   const [heldPaused, setHeldPaused] = useState(false);
+  const [atEnd, setAtEnd] = useState(false);
   /** Absolute time the viewer asked for. Held until the source can actually
    *  sit there, so the needle does not snap back to the converted window. */
   const [pendingSeek, setPendingSeek] = useState<number | null>(null);
@@ -379,7 +386,7 @@ export function VideoPlayer({
   const [scrubTime, setScrubTime] = useState<number | null>(null);
   const [hoverRatio, setHoverRatio] = useState<number | null>(null);
   const [pipSupported, setPipSupported] = useState(false);
-  const [activeCue, setActiveCue] = useState<SubtitleCue | null>(null);
+  const [activeCues, setActiveCues] = useState<SubtitleCue[]>([]);
 
   useEffect(() => setPipSupported(document.pictureInPictureEnabled), []);
   useEffect(() => watchViewerActivity(), []);
@@ -399,7 +406,10 @@ export function VideoPlayer({
   initialTimeRef.current = initialTime;
   // Subtitles are rendered by Cubo, not the browser's native track layer:
   // session playlists and cues both use absolute movie time.
-  const subtitleCuesRef = useRef<SubtitleCue[]>([]);
+  const lookupRef = useRef<ReturnType<typeof cueLookup> | null>(null);
+  const unavailableRef = useRef(onSubtitleUnavailable);
+  unavailableRef.current = onSubtitleUnavailable;
+  const activeTrack = subtitles.find((entry) => entry.id === activeSubtitleId);
   /** Set by the cue-display effect; lets the cue-loading effect repaint the
    *  visible caption once even while the frame loop sleeps (video paused). */
   const refreshCueRef = useRef<() => void>(() => undefined);
@@ -409,34 +419,36 @@ export function VideoPlayer({
     refreshCueRef.current();
   }, [subtitleOffset]);
   useEffect(() => {
-    subtitleCuesRef.current = [];
-    setActiveCue(null);
-    if (!activeSubtitleId) return;
-    const track = subtitles.find((entry) => entry.id === activeSubtitleId);
-    if (!track) return;
-    let cancelled = false;
-    void loadSubtitleCues(track.src).then((cues) => {
-      if (cancelled) return;
-      subtitleCuesRef.current = rescaleSubtitleCues(cues, track.fps, videoFps);
-      // Repaint immediately: the frame loop sleeps while the video is
-      // paused, so captions toggled on during a pause would otherwise stay
-      // blank until play/seek.
+    lookupRef.current = null;
+    setActiveCues([]);
+    const video = videoRef.current;
+    if (!activeTrack || !video) return;
+    const paint = (cues: SubtitleCue[]) => {
+      lookupRef.current = cueLookup(cues);
       refreshCueRef.current();
+    };
+    const unavailable = () => unavailableRef.current?.(activeTrack.id);
+    if (activeTrack.loadWindow) {
+      return watchSubtitleWindow(video, activeTrack.loadWindow, () => subtitleOffsetRef.current, paint, unavailable);
+    }
+    let cancelled = false;
+    void loadSubtitleCues(activeTrack.src).then((cues) => {
+      if (cancelled) return;
+      if (!cues.length) return unavailable();
+      paint(rescaleSubtitleCues(cues, activeTrack.fps, videoFps));
     });
     return () => {
       cancelled = true;
     };
-  }, [activeSubtitleId, subtitles, videoFps]);
+  }, [activeTrack, videoFps, src]);
 
   useEffect(() => {
     if (!activeSubtitleId) return;
     let frame: number | null = null;
     const update = () => {
       const video = videoRef.current;
-      const cues = subtitleCuesRef.current;
-      if (!video || cues.length === 0) return;
-      const cue = findActiveCue(cues, video.currentTime - subtitleOffsetRef.current);
-      setActiveCue((previous) => (previous === cue ? previous : cue));
+      if (!video || !lookupRef.current) return;
+      setActiveCues(lookupRef.current(video.currentTime - subtitleOffsetRef.current));
     };
     const tick = () => {
       update();
@@ -643,9 +655,13 @@ export function VideoPlayer({
     [durationHint, hls],
   );
 
+  const pauseChangeRef = useRef(onUserPauseChange);
+  pauseChangeRef.current = onUserPauseChange;
   const markUserPaused = useCallback((paused: boolean) => {
+    const changed = userPaused.current !== paused;
     userPaused.current = paused;
     setHeldPaused(paused);
+    if (changed) pauseChangeRef.current?.(paused);
   }, []);
 
   const requestPlay = useCallback((video: HTMLVideoElement) => {
@@ -700,6 +716,7 @@ export function VideoPlayer({
     lastObservedTime.current = null;
     setDuration(hls && durationHint && Number.isFinite(durationHint) ? durationHint : 0);
     setCurrentTime(0);
+    setAtEnd(false);
     setBufferedRanges([]);
     setWaiting(true);
     setBlocked(false);
@@ -911,11 +928,11 @@ export function VideoPlayer({
     creditsWindow != null &&
     creditsTime >= creditsWindow.start &&
     creditsTime < (creditsWindow.end ?? Number.POSITIVE_INFINITY);
-  // A dismissed credits prompt re-arms once the playhead leaves the window,
-  // so rewinding back into it offers the actions again.
+  // Rewind before the marker to re-arm the prompt. Passing its end
+  // should respect "Watch credits" through the final frame.
   useEffect(() => {
-    if (!inCredits) setCreditsDismissed(false);
-  }, [inCredits]);
+    if (creditsWindow && creditsTime < creditsWindow.start) setCreditsDismissed(false);
+  }, [creditsTime, creditsWindow]);
 
   // The intro skipper gets one standalone reveal per window entry — it shows
   // on its own when the intro starts, no controls needed. Once the viewer
@@ -939,7 +956,7 @@ export function VideoPlayer({
   // the chrome cannot be raised until the viewer picks Watch credits (or
   // the window ends). Clicking the video still plays/pauses — only the
   // controls bar is suppressed.
-  const creditsTakeover = inCredits && !creditsDismissed;
+  const creditsTakeover = inCredits && !creditsDismissed && !atEnd;
   const creditsTakeoverRef = useRef(creditsTakeover);
   creditsTakeoverRef.current = creditsTakeover;
   const buffering = (waiting || pendingSeek != null) && !blocked && !heldPaused;
@@ -993,17 +1010,27 @@ export function VideoPlayer({
   // A pointer heading for the buttons eases the fill a little (never more
   // than the cap in lib/pointer-intent), so a viewer reaching for Watch
   // credits gets a beat longer without the countdown visibly slowing.
-  const nextCountdown = onNextEpisode != null && autoPlayNext;
+  const nextCountdown = onNextEpisode != null && autoPlayNext && !atEnd;
   const creditsActionsRef = useRef<HTMLDivElement | null>(null);
   const nextFillRef = useRef<HTMLSpanElement | null>(null);
   const nextFillPos = useRef(0);
   const nextFired = useRef(false);
   useEffect(() => {
-    if (creditsTakeover) return;
+    if (creditsTakeover || atEnd) return;
     nextFillPos.current = 0;
     nextFired.current = false;
     if (nextFillRef.current) nextFillRef.current.style.transform = 'scaleX(0)';
-  }, [creditsTakeover]);
+  }, [creditsTakeover, atEnd]);
+  // No credits marker, or a marker shorter than the countdown. Only a
+  // real end event can advance in this case. Otherwise leave the button
+  // available for a deliberate choice, including after Watch credits.
+  useEffect(() => {
+    if (!atEnd || !onNextEpisode || nextFired.current || creditsDismissed) return;
+    if (autoPlayNext && viewerStillWatching()) {
+      nextFired.current = true;
+      onNextEpisode();
+    }
+  }, [atEnd, autoPlayNext, creditsDismissed, onNextEpisode]);
   useEffect(() => {
     if (!creditsTakeover || !onNextEpisode || !autoPlayNext || !playing) return;
     // Nobody has touched the page for hours: stop at the credits rather
@@ -1154,6 +1181,7 @@ export function VideoPlayer({
     if (!video) return;
     if (video.paused) {
       markUserPaused(false);
+      if (video.ended) video.currentTime = 0;
       requestPlay(video);
     } else {
       markUserPaused(true);
@@ -1179,6 +1207,7 @@ export function VideoPlayer({
       markViewerActive();
       markUserPaused(false);
       const video = videoRef.current;
+      if (video?.ended) video.currentTime = 0;
       if (video) requestPlay(video);
     });
     navigator.mediaSession.setActionHandler('pause', () => {
@@ -1463,6 +1492,7 @@ export function VideoPlayer({
         onClick={togglePlay}
         onDoubleClick={toggleFullscreen}
         onPlay={() => {
+          setAtEnd(false);
           setPlaying(true);
           setBlocked(false);
           lastProgressWallTime.current = performance.now();
@@ -1484,6 +1514,14 @@ export function VideoPlayer({
           ) {
             requestPlay(video);
           }
+        }}
+        onEnded={(event) => {
+          const video = event.currentTarget;
+          if (!video.ended || !reachedEpisodeEnd(video.currentTime, resolveDuration(video))) return;
+          markUserPaused(true);
+          setWaiting(false);
+          setAtEnd(true);
+          if (!creditsMarkedRef.current) onCreditsReachedRef.current?.();
         }}
         onWaiting={() => {
           if (!userPaused.current) setWaiting(true);
@@ -1519,6 +1557,7 @@ export function VideoPlayer({
         }}
         onSeeked={(event) => {
           const video = event.currentTarget;
+          if (!video.ended) setAtEnd(false);
           syncBuffered(video);
           applyPendingSeek(video);
           if (pendingSeekRef.current == null) setCurrentTime(video.currentTime);
@@ -1628,27 +1667,32 @@ export function VideoPlayer({
           </button>
         </div>
       ) : null}
-      {creditsTakeover && creditsWindow ? (
+      {creditsTakeover || (atEnd && onNextEpisode) ? (
         <div
           ref={creditsActionsRef}
           className={`absolute right-4 z-20 flex items-center gap-3 transition-[bottom] duration-300 sm:right-6 ${
             controlsVisible ? 'bottom-24' : 'bottom-6'
           }`}
         >
-          <button
-            type="button"
-            onClick={() => setCreditsDismissed(true)}
-            className="cursor-pointer rounded-full border border-white/30 bg-black/60 px-3.5 py-2 text-[0.8rem] font-medium text-white/90 backdrop-blur-md transition-colors hover:border-white/50 hover:text-white"
-          >
-            {creditsKind === 'preview' ? 'Watch preview' : 'Watch credits'}
-          </button>
+          {!atEnd ? (
+            <button
+              type="button"
+              onClick={() => setCreditsDismissed(true)}
+              className="cursor-pointer rounded-full border border-white/30 bg-black/60 px-3.5 py-2 text-[0.8rem] font-medium text-white/90 backdrop-blur-md transition-colors hover:border-white/50 hover:text-white"
+            >
+              {creditsKind === 'preview' ? 'Watch preview' : 'Watch credits'}
+            </button>
+          ) : null}
           <button
             type="button"
             onClick={() => {
               // With nothing to play next (a movie, a finale), the title is
               // done: leave the player instead of parking on the last frame.
-              if (onNextEpisode) onNextEpisode();
-              else goBack();
+              if (!onNextEpisode) goBack();
+              else if (!nextFired.current) {
+                nextFired.current = true;
+                onNextEpisode();
+              }
             }}
             className={`relative isolate flex cursor-pointer items-center gap-2 overflow-hidden rounded-full px-4 py-2 text-[0.8rem] font-medium text-black transition-colors ${
               nextCountdown ? 'bg-white/70' : 'bg-white hover:bg-white/85'
@@ -1993,8 +2037,9 @@ export function VideoPlayer({
           Sits low by default and eases up above the controls while shown;
           an ASS `\anN` tag moves it to the top or middle (e.g. to clear an
           on-screen name card) and clears the top chrome the same way. */}
-      {activeCue ? (
+      {activeCues.map((activeCue) => (
         <div
+          key={activeCue.align ?? 2}
           aria-live="off"
           className={`pointer-events-none absolute inset-x-0 z-10 flex px-[8%] transition-transform duration-300 ease-out ${
             cueRow(activeCue.align) === 'top'
@@ -2017,7 +2062,7 @@ export function VideoPlayer({
             {activeCue.text}
           </span>
         </div>
-      ) : null}
+      ))}
     </div>
   );
 }

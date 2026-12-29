@@ -34,7 +34,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use tokio::io::{AsyncReadExt, BufReader};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader, BufWriter};
 use tokio::process::Command;
 use tokio::sync::watch;
 
@@ -44,11 +44,14 @@ use crate::segment_plan::SegmentPlan;
 /// Added to every output timestamp; subtracted again when filing fragments.
 pub const OUTPUT_TS_OFFSET: f64 = 60.0;
 /// How far past the viewer's position a job may convert before it pauses.
-const AHEAD_SECONDS: f64 = 150.0;
+const AHEAD_SECONDS: f64 = 96.0;
 /// Converted media kept behind the viewer for instant short rewinds.
-const BEHIND_SECONDS: f64 = 240.0;
+const BEHIND_SECONDS: f64 = 90.0;
 /// Hard cap on converted segments kept on disk per session.
-const SEGMENT_BUDGET_BYTES: u64 = 1536 * 1024 * 1024;
+const SEGMENT_BUDGET_BYTES: u64 = 224 * 1024 * 1024;
+/// Stop conversion before retention would throw out the next requested
+/// segments of a high-bitrate source. Leave space for immediate rewinds.
+const AHEAD_BYTES: u64 = 112 * 1024 * 1024;
 /// A request this far past the running job's position starts a new job
 /// there rather than waiting for sequential conversion to arrive.
 const RESTART_DISTANCE_SECONDS: f64 = 24.0;
@@ -166,6 +169,35 @@ impl Drop for Job {
     }
 }
 
+/// Build a segment directly in its private scratch file. A seek can cancel
+/// the job in the middle of an mdat, so readers only see an atomic rename.
+struct PendingSegment {
+    index: usize,
+    path: PathBuf,
+    writer: BufWriter<tokio::fs::File>,
+    length: u64,
+    published: bool,
+}
+
+impl PendingSegment {
+    async fn write(&mut self, bytes: &[u8]) -> Result<(), String> {
+        self.writer
+            .write_all(bytes)
+            .await
+            .map_err(|error| format!("writing segment: {error}"))?;
+        self.length += bytes.len() as u64;
+        Ok(())
+    }
+}
+
+impl Drop for PendingSegment {
+    fn drop(&mut self) {
+        if !self.published {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
 #[derive(Default)]
 struct State {
     init: Option<Bytes>,
@@ -174,6 +206,8 @@ struct State {
     next_job_id: u64,
     /// Segment the viewer is at or asked for most recently.
     focus: usize,
+    /// Requests in arrival order, including readers still opening a file.
+    pending: Vec<usize>,
     /// The viewer's position from the last heartbeat, in seconds.
     playhead: f64,
     failures: BTreeMap<usize, u32>,
@@ -189,6 +223,31 @@ pub struct Remuxer {
     dir: PathBuf,
     state: Mutex<State>,
     version: watch::Sender<u64>,
+}
+
+/// Heartbeats often still report the previous scene during a seek. Keep
+/// the new target alive until the HTTP reader owns a file descriptor, even
+/// when a second request or a late heartbeat arrives in the meantime.
+struct SegmentRequest<'a> {
+    remuxer: &'a Remuxer,
+    index: usize,
+}
+
+impl Drop for SegmentRequest<'_> {
+    fn drop(&mut self) {
+        let mut state = self.remuxer.state.lock().unwrap();
+        if let Some(i) = state.pending.iter().position(|index| *index == self.index) {
+            state.pending.remove(i);
+        }
+        if let Some(&next) = state.pending.last() {
+            state.focus = next;
+        } else if !state.segments.contains_key(&self.index) {
+            // A timeout or a cancelled request no longer drives conversion.
+            state.focus = self.remuxer.plan.index_at(state.playhead);
+        }
+        drop(state);
+        self.remuxer.bump();
+    }
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -264,16 +323,10 @@ impl Remuxer {
                 .copied()
                 .find(|&(start, end)| index >= start && index <= end)
         };
-        let (run_start, run_end, anchor) = if let Some((start, end)) = run_for(center_idx) {
-            (start, end, center_idx)
-        } else {
-            let nearest = ready
-                .iter()
-                .copied()
-                .min_by_key(|index| index.abs_diff(center_idx))?;
-            let (start, end) = run_for(nearest)?;
-            (start, end, nearest)
-        };
+        // A seek can leave a large contiguous run from the old playhead.
+        // Never align the new scene against that stale audio.
+        let (run_start, run_end) = run_for(center_idx)?;
+        let anchor = center_idx;
 
         // Include about twenty seconds of context before the requested center,
         // bounded by the contiguous run that is already on disk.
@@ -294,7 +347,7 @@ impl Remuxer {
             }
             index += 1;
         }
-        if total_seconds < 12.0 {
+        if total_seconds < crate::subtitle_sync::MIN_WINDOW_SECONDS as f64 {
             return None;
         }
         Some((init, paths, self.plan.start(first), self.input.origin))
@@ -304,10 +357,34 @@ impl Remuxer {
         self.version.send_modify(|value| *value = value.wrapping_add(1));
     }
 
+    fn window_start(&self, state: &State) -> f64 {
+        let focus = self.plan.start(state.focus);
+        if focus < state.playhead - BEHIND_SECONDS || focus > state.playhead + AHEAD_SECONDS {
+            // A long seek. Do not convert all the way back to the old scene.
+            focus
+        } else {
+            state.playhead
+        }
+    }
+
     /// Highest segment the running job may complete before pausing.
     fn limit(&self, state: &State) -> usize {
-        let from = self.plan.start(state.focus.min(self.plan.len() - 1));
-        self.plan.index_at(from + AHEAD_SECONDS)
+        // A browser fetching the end of its own forward buffer must not
+        // advance Core's entire conversion window another minute. Always
+        // admit the requested segment and its neighbours, including on seek.
+        let minimum = (state.focus + 2).min(self.plan.len() - 1);
+        let start = self.window_start(state);
+        let mut limit = self.plan.index_at(start + AHEAD_SECONDS).max(minimum);
+        let mut bytes = 0;
+        let first = self.plan.index_at(start);
+        for (&index, &length) in state.segments.range(first..=limit) {
+            bytes += length;
+            if bytes >= AHEAD_BYTES {
+                limit = index.max(minimum);
+                break;
+            }
+        }
+        limit
     }
 
     /// Reports the viewer's position (heartbeats). Moves the conversion
@@ -316,9 +393,11 @@ impl Remuxer {
         let index = self.plan.index_at(seconds.max(0.0));
         let changed = {
             let mut state = self.state.lock().unwrap();
+            let previous = self.plan.index_at(state.playhead);
             state.playhead = seconds.max(0.0);
-            let changed = state.focus != index;
-            state.focus = index;
+            let focus = state.pending.last().copied().unwrap_or(index);
+            let changed = focus != state.focus || index != previous;
+            state.focus = focus;
             changed
         };
         if changed {
@@ -413,20 +492,29 @@ impl Remuxer {
         }
     }
 
-    pub async fn segment(self: &Arc<Self>, index: usize, timeout: Duration) -> Result<Bytes, RemuxError> {
+    fn request_segment(&self, index: usize) -> SegmentRequest<'_> {
+        let mut state = self.state.lock().unwrap();
+        state.pending.push(index);
+        state.focus = index;
+        drop(state);
+        self.bump();
+        SegmentRequest {
+            remuxer: self,
+            index,
+        }
+    }
+
+    pub async fn open_segment(
+        self: &Arc<Self>,
+        index: usize,
+        timeout: Duration,
+    ) -> Result<tokio::fs::File, RemuxError> {
         if index >= self.plan.len() {
             return Err(RemuxError::Failed("segment is past the end".into()));
         }
         let deadline = Instant::now() + timeout;
         let mut changes = self.version.subscribe();
-        {
-            let mut state = self.state.lock().unwrap();
-            if state.focus != index {
-                state.focus = index;
-                drop(state);
-                self.bump();
-            }
-        }
+        let _request = self.request_segment(index);
         loop {
             let ready = {
                 let mut state = self.state.lock().unwrap();
@@ -436,18 +524,23 @@ impl Remuxer {
                 if state.segments.contains_key(&index) {
                     true
                 } else {
-                    self.ensure_job_for(&mut state, index)?;
+                    // A single ffmpeg job serves this session. Two distant
+                    // readers must not repeatedly cancel each other's jobs.
+                    if state.pending.last() == Some(&index) {
+                        self.ensure_job_for(&mut state, index)?;
+                    }
                     false
                 }
             };
             if ready {
-                match tokio::fs::read(self.segment_path(index)).await {
-                    Ok(bytes) => return Ok(Bytes::from(bytes)),
-                    Err(_) => {
+                match tokio::fs::File::open(self.segment_path(index)).await {
+                    Ok(file) => return Ok(file),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                         // Retention removed it between the check and the read.
                         self.state.lock().unwrap().segments.remove(&index);
                         continue;
                     }
+                    Err(error) => return Err(RemuxError::Failed(format!("opening segment: {error}"))),
                 }
             }
             wait_for_change(&mut changes, deadline).await?;
@@ -599,10 +692,12 @@ impl Remuxer {
             });
         }
 
-        let mut reader = BufReader::with_capacity(256 * 1024, stdout);
+        let mut reader = stdout;
         let mut splitter = Fmp4Splitter::new();
-        let mut buffer = vec![0u8; 256 * 1024];
-        let mut current: Option<(usize, Vec<u8>)> = None;
+        let mut buffer = vec![0u8; 64 * 1024];
+        let mut current: Option<PendingSegment> = None;
+        let mut finish_on_last_chunk = false;
+        let mut preroll = false;
         // The segment after the last one opened.
         let mut next = start;
         let mut changes = self.version.subscribe();
@@ -628,7 +723,8 @@ impl Remuxer {
                     Fmp4Event::Fragment(fragment) => {
                         let time = fragment.video_start - OUTPUT_TS_OFFSET - self.input.origin;
                         let index = self.plan.index_for_fragment(time);
-                        if index < start {
+                        preroll = index < start;
+                        if preroll {
                             // Pre-roll from a landing keyframe before the boundary.
                             continue;
                         }
@@ -636,28 +732,40 @@ impl Remuxer {
                         // no keyframe (only possible on grid plans) files its
                         // next fragment under the first unfilled segment.
                         let index = index.min(next);
-                        match current.as_mut() {
-                            Some((open, bytes)) if *open == index => {
-                                bytes.extend_from_slice(&fragment.bytes);
+                        if current.as_ref().is_none_or(|open| open.index != index) {
+                            if let Some(done) = current.take() {
+                                self.store_segment(id, done).await?;
                             }
-                            _ => {
-                                if let Some((done, bytes)) = current.take() {
-                                    self.store_segment(id, done, bytes).await?;
-                                }
-                                self.set_cursor(id, index);
-                                self.wait_for_room(id, index, &mut changes).await?;
-                                current = Some((index, fragment.bytes.to_vec()));
-                                next = index + 1;
-                            }
+                            self.set_cursor(id, index);
+                            self.wait_for_room(id, index, &mut changes).await?;
+                            let path = self.dir.join(format!("{index}.m4s.{id}.tmp"));
+                            let file = tokio::fs::File::create(&path)
+                                .await
+                                .map_err(|error| format!("creating segment: {error}"))?;
+                            current = Some(PendingSegment {
+                                index,
+                                path,
+                                writer: BufWriter::with_capacity(128 * 1024, file),
+                                length: 0,
+                                published: false,
+                            });
+                            next = index + 1;
                         }
+                        current.as_mut().unwrap().write(&fragment.bytes).await?;
                         // The segment is complete once its last fragment is
                         // in. Waiting for the next fragment to say so costs a
                         // whole extra keyframe interval of source data.
                         let until = fragment.video_end - OUTPUT_TS_OFFSET - self.input.origin;
-                        if self.plan.is_filled(index, until) {
-                            if let Some((done, bytes)) = current.take() {
-                                self.store_segment(id, done, bytes).await?;
-                            }
+                        finish_on_last_chunk = self.plan.is_filled(index, until);
+                    }
+                    Fmp4Event::Media { bytes, last } => {
+                        if preroll {
+                            continue;
+                        }
+                        let open = current.as_mut().ok_or("media without a segment")?;
+                        open.write(&bytes).await?;
+                        if last && finish_on_last_chunk {
+                            self.store_segment(id, current.take().unwrap()).await?;
                         }
                     }
                 }
@@ -676,8 +784,9 @@ impl Remuxer {
                 format!("ffmpeg failed: {tail}")
             });
         }
-        if let Some((done, bytes)) = current.take() {
-            self.store_segment(id, done, bytes).await?;
+        splitter.finish()?;
+        if let Some(done) = current {
+            self.store_segment(id, done).await?;
         }
         self.set_cursor(id, self.plan.len());
         Ok(())
@@ -722,16 +831,18 @@ impl Remuxer {
         self.dir.join(format!("{index}.m4s"))
     }
 
-    async fn store_segment(&self, id: u64, index: usize, bytes: Vec<u8>) -> Result<(), String> {
-        let path = self.segment_path(index);
-        let temp = self.dir.join(format!("{index}.m4s.{id}.tmp"));
-        let length = bytes.len() as u64;
-        tokio::fs::write(&temp, &bytes)
+    async fn store_segment(&self, id: u64, mut segment: PendingSegment) -> Result<(), String> {
+        let index = segment.index;
+        let length = segment.length;
+        segment
+            .writer
+            .flush()
             .await
             .map_err(|error| format!("could not write segment: {error}"))?;
-        tokio::fs::rename(&temp, &path)
+        tokio::fs::rename(&segment.path, self.segment_path(index))
             .await
             .map_err(|error| format!("could not store segment: {error}"))?;
+        segment.published = true;
         {
             let mut state = self.state.lock().unwrap();
             state.segments.insert(index, length);
@@ -745,12 +856,12 @@ impl Remuxer {
         Ok(())
     }
 
-    /// Drops converted media far from the viewer. The source file stays on
-    /// disk, so anything dropped here can be reconverted in moments.
+    /// Drops converted media far from the viewer. An evicted segment can
+    /// be converted again, fetching any missing source pieces on demand.
     fn enforce_retention(&self) {
         let removed: Vec<usize> = {
             let mut state = self.state.lock().unwrap();
-            let focus_time = self.plan.start(state.focus.min(self.plan.len() - 1));
+            let focus_time = self.window_start(&state);
             let mut removed = Vec::new();
             let too_far: Vec<usize> = state
                 .segments
@@ -758,7 +869,9 @@ impl Remuxer {
                 .copied()
                 .filter(|index| {
                     let start = self.plan.start(*index);
-                    start < focus_time - BEHIND_SECONDS || start > focus_time + AHEAD_SECONDS * 2.0
+                    !state.pending.contains(index)
+                        && (start < focus_time - BEHIND_SECONDS
+                            || start > focus_time + AHEAD_SECONDS * 2.0)
                 })
                 .collect();
             for index in too_far {
@@ -767,13 +880,14 @@ impl Remuxer {
             }
             let mut total: u64 = state.segments.values().sum();
             while total > SEGMENT_BUDGET_BYTES {
+                let first = self.plan.index_at(focus_time);
                 let focus = state.focus;
                 let Some(farthest) = state
                     .segments
                     .keys()
                     .copied()
-                    .filter(|index| *index < focus || *index > focus + 2)
-                    .max_by_key(|index| index.abs_diff(focus))
+                    .filter(|index| !state.pending.contains(index) && (*index < focus || *index > focus + 2))
+                    .max_by_key(|index| (*index < first, index.abs_diff(first)))
                 else {
                     break;
                 };
@@ -807,6 +921,10 @@ mod tests {
     use crate::test_support::{ffmpeg, fixture_mkv, fragment_times, FixtureSpec};
 
     fn window_test_remuxer(dir: PathBuf) -> Arc<Remuxer> {
+        test_remuxer_with_duration(dir, 120.0)
+    }
+
+    fn test_remuxer_with_duration(dir: PathBuf, duration: f64) -> Arc<Remuxer> {
         Remuxer::new(
             RemuxInput {
                 ffmpeg: PathBuf::from("ffmpeg"),
@@ -817,9 +935,49 @@ mod tests {
                 transcode: None,
                 origin: 1.25,
             },
-            SegmentPlan::grid(120.0),
+            SegmentPlan::grid(duration),
             dir,
         )
+    }
+
+    #[test]
+    fn late_heartbeats_cannot_pause_or_evict_a_pending_seek() {
+        let dir = std::env::temp_dir().join(format!("cubo-seek-{}", uuid::Uuid::new_v4()));
+        let remuxer = test_remuxer_with_duration(dir, 1800.0);
+        let far = remuxer.plan.index_at(1200.0);
+        let seek = remuxer.request_segment(far);
+        remuxer.set_playhead(7.0);
+        {
+            let mut state = remuxer.state.lock().unwrap();
+            assert!(remuxer.limit(&state) >= far);
+            state.segments.insert(far, 4 * 1024 * 1024);
+        }
+        // While the file is opening, the browser also asks for a rewind.
+        let rewind = remuxer.request_segment(1);
+        remuxer.set_playhead(1200.0);
+        remuxer.enforce_retention();
+        {
+            let state = remuxer.state.lock().unwrap();
+            assert!(state.segments.contains_key(&far));
+            assert!(remuxer.limit(&state) < far);
+        }
+        drop(rewind);
+        assert_eq!(remuxer.status().focus, far);
+        drop(seek);
+        remuxer.set_playhead(0.0);
+        assert_eq!(remuxer.status().segments_ready, 0);
+    }
+
+    #[test]
+    fn high_bitrate_segment_requests_do_not_move_the_entire_conversion_window() {
+        let remuxer = test_remuxer_with_duration(PathBuf::new(), 1800.0);
+        let mut state = remuxer.state.lock().unwrap();
+        for i in 0..8 {
+            state.segments.insert(i, AHEAD_BYTES / 4);
+        }
+        assert_eq!(remuxer.limit(&state), 3);
+        state.focus = 5;
+        assert_eq!(remuxer.limit(&state), 7);
     }
 
     #[test]
@@ -847,13 +1005,21 @@ mod tests {
         {
             let mut state = remuxer.state.lock().unwrap();
             state.init = Some(Bytes::from_static(b"init"));
+            state.segments.insert(3, 1);
             state.segments.insert(4, 1);
             state.segments.insert(5, 1);
             state.segments.insert(7, 1);
         }
         let (_, paths, fallback_start, _) = remuxer.ready_audio_window(50.0, 90.0).unwrap();
-        assert_eq!(paths, (4..=5).map(|index| dir.join(format!("{index}.m4s"))).collect::<Vec<_>>());
-        assert_eq!(fallback_start, 40.0);
+        assert_eq!(
+            paths,
+            (3..=5)
+                .map(|index| dir.join(format!("{index}.m4s")))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(fallback_start, 30.0);
+        assert!(remuxer.ready_audio_window(65.0, 90.0).is_none());
+        assert!(remuxer.ready_audio_window(72.0, 90.0).is_none());
     }
 
     #[test]
@@ -917,10 +1083,12 @@ mod tests {
     }
 
     async fn check(remuxer: &Arc<Remuxer>, init: &[u8], index: usize) {
-        let segment = remuxer
-            .segment(index, Duration::from_secs(60))
+        let mut file = remuxer
+            .open_segment(index, Duration::from_secs(60))
             .await
             .unwrap_or_else(|error| panic!("segment {index}: {error}"));
+        let mut segment = Vec::new();
+        file.read_to_end(&mut segment).await.unwrap();
         assert_segment_fits(remuxer, init, index, &segment);
     }
 

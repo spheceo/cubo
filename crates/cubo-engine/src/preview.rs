@@ -6,7 +6,7 @@ use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
 use tokio::process::Command;
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 
@@ -14,8 +14,8 @@ use crate::session::{CreateSessionRequest, Phase, PlaybackSession, SessionManage
 use crate::transcode::TranscodeManager;
 
 pub const PREVIEW_CLIP_SECONDS: f64 = 20.0;
-pub const MAX_PREVIEW_FILES: usize = 24;
-pub const MAX_PREVIEW_CACHE_BYTES: u64 = 160 * 1024 * 1024;
+pub const MAX_PREVIEW_FILES: usize = 8;
+pub const MAX_PREVIEW_CACHE_BYTES: u64 = 64 * 1024 * 1024;
 pub const PREVIEW_BUILD_TIMEOUT: Duration = Duration::from_secs(28);
 
 const MIN_CLIP_BYTES: u64 = 16_384;
@@ -84,6 +84,7 @@ pub fn clip_start_for(duration: f64, fraction: f64) -> f64 {
 
 pub struct PreviewManager {
     dir: PathBuf,
+    clearing: watch::Sender<()>,
     in_flight: Mutex<HashMap<String, broadcast::Sender<Result<PreviewResponse, String>>>>,
 }
 
@@ -123,6 +124,7 @@ impl PreviewManager {
     pub fn new(dir: PathBuf) -> Self {
         Self {
             dir,
+            clearing: watch::Sender::new(()),
             in_flight: Mutex::new(HashMap::new()),
         }
     }
@@ -132,6 +134,31 @@ impl PreviewManager {
         Some(self.dir.join(format!("{clean}.mp4")))
     }
 
+    pub async fn clear(&self) -> Result<(), String> {
+        self.clearing.send_replace(());
+        match tokio::fs::remove_dir_all(&self.dir).await {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(format!("Could not clear preview clips: {error}")),
+        }
+    }
+
+    pub async fn cached(&self, key: &str) -> Option<PreviewResponse> {
+        let path = self.clip_path(key)?;
+        let file = tokio::fs::File::open(path).await.ok()?;
+        let metadata = file.metadata().await.ok()?;
+        if !metadata.is_file() || metadata.len() <= MIN_CLIP_BYTES {
+            return None;
+        }
+        // Last access drives pruning. A read-only cache hit is still usable.
+        let _ = file.into_std().await.set_modified(SystemTime::now());
+        Some(PreviewResponse {
+            clip_url: format!("/v1/preview/clips/{key}"),
+            cached: true,
+            duration_seconds: Some(PREVIEW_CLIP_SECONDS),
+        })
+    }
+
     pub async fn get_or_build(
         &self,
         sessions: &Arc<SessionManager>,
@@ -139,15 +166,9 @@ impl PreviewManager {
         request: PreviewRequest,
     ) -> Result<PreviewResponse, String> {
         let key = sanitize_key(&request.cache_key).ok_or("invalid preview cache key")?;
-        let path = self.dir.join(format!("{key}.mp4"));
-        if let Ok(metadata) = tokio::fs::metadata(&path).await {
-            if metadata.len() > MIN_CLIP_BYTES {
-                return Ok(PreviewResponse {
-                    clip_url: format!("/v1/preview/clips/{key}"),
-                    cached: true,
-                    duration_seconds: Some(PREVIEW_CLIP_SECONDS),
-                });
-            }
+        let mut clearing = self.clearing.subscribe();
+        if let Some(hit) = self.cached(&key).await {
+            return Ok(hit);
         }
         if request.sources.is_empty() {
             return Err("no preview sources".into());
@@ -179,7 +200,10 @@ impl PreviewManager {
             sender,
             active: true,
         };
-        let result = self.build_clip(&key, sessions, transcode, request).await;
+        let result = tokio::select! {
+            result = self.build_clip(&key, sessions, transcode, request) => result,
+            _ = clearing.changed() => Err("preview cache cleared".into()),
+        };
         owner.finish(result)
     }
 
@@ -256,21 +280,38 @@ impl PreviewManager {
             _ => false,
         };
 
-        let temp_path = self.dir.join(format!("{key}.mp4.tmp"));
+        // An interrupted extraction must not leave its partial output on
+        // disk or delete the next build's file when its guard is dropped.
+        let temp_path = self
+            .dir
+            .join(format!("{key}.{}.mp4.tmp", uuid::Uuid::new_v4()));
+        let _cleanup = PartialClip(temp_path.clone());
         let final_path = self.dir.join(format!("{key}.mp4"));
-        let _ = tokio::fs::remove_file(&temp_path).await;
 
         let mut command = Command::new(ffmpeg);
         command
             .arg("-nostdin")
             .args(["-v", "error"])
+            .args([
+                "-threads",
+                "2",
+                "-analyzeduration",
+                "2M",
+                "-probesize",
+                "1M",
+            ])
             .arg("-ss")
             .arg(format!("{clip_start:.2}"))
             .arg("-i")
             .arg(&stream_url)
             .arg("-t")
             .arg(format!("{PREVIEW_CLIP_SECONDS:.1}"))
-            .args(["-map", "0:v:0", "-map", "0:a:0?"]);
+            .args(["-map", "0:v:0", "-map"])
+            .arg(
+                status
+                    .audio_index
+                    .map_or_else(|| "0:a:0?".into(), |i| format!("0:{i}?")),
+            );
         if copy_video {
             command.args(["-c:v", "copy"]);
         } else {
@@ -288,6 +329,8 @@ impl PreviewManager {
                 command.args([
                     "-c:v",
                     "libx264",
+                    "-threads:v",
+                    "3",
                     "-preset",
                     "ultrafast",
                     "-crf",
@@ -302,50 +345,31 @@ impl PreviewManager {
         command
             .args(["-c:a", "aac", "-ac", "2", "-b:a", "128k"])
             .args(["-sn", "-dn"])
-            .args(["-movflags", "+faststart"])
+            .args(["-movflags", "+faststart", "-fs", "24M"])
             .args(["-f", "mp4"])
             .arg(&temp_path)
             .stdout(Stdio::null())
-            .stderr(Stdio::piped())
+            .stderr(Stdio::null())
             .kill_on_drop(true);
 
-        let output = match tokio::time::timeout(timeout_budget, command.output()).await {
-            Ok(Ok(output)) => output,
-            Ok(Err(error)) => {
-                let _ = tokio::fs::remove_file(&temp_path).await;
-                return Err(format!("could not start ffmpeg: {error}"));
-            }
-            Err(_) => {
-                let _ = tokio::fs::remove_file(&temp_path).await;
-                return Err("preview extraction timed out".into());
-            }
-        };
+        let output = tokio::time::timeout(timeout_budget, command.output())
+            .await
+            .map_err(|_| "preview extraction timed out".to_string())?
+            .map_err(|error| format!("could not start ffmpeg: {error}"))?;
         if !output.status.success() {
-            let _ = tokio::fs::remove_file(&temp_path).await;
-            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-            return Err(if stderr.is_empty() {
-                format!("ffmpeg exited with {}", output.status)
-            } else {
-                format!("ffmpeg failed: {stderr}")
-            });
+            return Err(format!("preview extraction failed ({})", output.status));
         }
-
-        let length = match tokio::fs::metadata(&temp_path).await {
-            Ok(metadata) => metadata.len(),
-            Err(error) => {
-                let _ = tokio::fs::remove_file(&temp_path).await;
-                return Err(format!("ffmpeg wrote no preview clip: {error}"));
-            }
-        };
-        if length <= MIN_CLIP_BYTES {
-            let _ = tokio::fs::remove_file(&temp_path).await;
-            return Err("ffmpeg wrote a truncated preview clip".into());
+        let length = tokio::fs::metadata(&temp_path)
+            .await
+            .map_err(|error| format!("ffmpeg wrote no preview clip: {error}"))?
+            .len();
+        if length <= MIN_CLIP_BYTES || length > MAX_PREVIEW_CACHE_BYTES {
+            return Err("ffmpeg wrote an invalid preview clip".into());
         }
-        if let Err(error) = tokio::fs::rename(&temp_path, &final_path).await {
-            let _ = tokio::fs::remove_file(&temp_path).await;
-            return Err(format!("could not cache preview clip: {error}"));
-        }
-        self.enforce_cache_limit().await;
+        tokio::fs::rename(&temp_path, &final_path)
+            .await
+            .map_err(|error| format!("could not cache preview clip: {error}"))?;
+        self.enforce_cache_limit(Some(&final_path)).await;
 
         Ok(PreviewResponse {
             clip_url: format!("/v1/preview/clips/{key}"),
@@ -354,7 +378,7 @@ impl PreviewManager {
         })
     }
 
-    async fn enforce_cache_limit(&self) {
+    pub async fn enforce_cache_limit(&self, keep: Option<&Path>) {
         let mut entries: Vec<(PathBuf, u64, SystemTime)> = Vec::new();
         let mut read_dir = match tokio::fs::read_dir(&self.dir).await {
             Ok(read_dir) => read_dir,
@@ -362,9 +386,6 @@ impl PreviewManager {
         };
         while let Ok(Some(entry)) = read_dir.next_entry().await {
             let path = entry.path();
-            if path.extension().and_then(|extension| extension.to_str()) != Some("mp4") {
-                continue;
-            }
             let Ok(metadata) = entry.metadata().await else {
                 continue;
             };
@@ -372,7 +393,15 @@ impl PreviewManager {
                 continue;
             }
             let modified = metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-            entries.push((path, metadata.len(), modified));
+            if path.extension().is_some_and(|ext| ext == "mp4") {
+                entries.push((path, metadata.len(), modified));
+            } else if path.to_string_lossy().ends_with(".mp4.tmp")
+                && modified
+                    .elapsed()
+                    .is_ok_and(|age| age > PREVIEW_BUILD_TIMEOUT * 2)
+            {
+                let _ = tokio::fs::remove_file(path).await;
+            }
         }
 
         entries.sort_by(|left, right| left.2.cmp(&right.2).then_with(|| left.0.cmp(&right.0)));
@@ -382,11 +411,19 @@ impl PreviewManager {
             if count <= MAX_PREVIEW_FILES && total_bytes <= MAX_PREVIEW_CACHE_BYTES {
                 break;
             }
-            if tokio::fs::remove_file(&path).await.is_ok() {
+            if Some(path.as_path()) != keep && tokio::fs::remove_file(&path).await.is_ok() {
                 count = count.saturating_sub(1);
                 total_bytes = total_bytes.saturating_sub(len);
             }
         }
+    }
+}
+
+struct PartialClip(PathBuf);
+
+impl Drop for PartialClip {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
     }
 }
 
@@ -493,6 +530,7 @@ async fn race_sources(
             title: request.title.clone(),
             file_index: source.file_index,
             resume_seconds: None,
+            next_for_session: None,
             hevc: false,
             audio_language: None,
             transcode_video: false,
@@ -588,7 +626,7 @@ mod tests {
             write_clip(&dir, &format!("clip-{index:02}.mp4"), 1024, index as u64);
         }
         let manager = PreviewManager::new(dir.clone());
-        manager.enforce_cache_limit().await;
+        manager.enforce_cache_limit(None).await;
         assert!(!dir.join("clip-00.mp4").exists());
         assert!(!dir.join("clip-01.mp4").exists());
         assert!(dir.join("clip-02.mp4").exists());
@@ -603,16 +641,16 @@ mod tests {
     async fn cache_limit_evicts_oldest_files_over_the_byte_cap() {
         let dir = std::env::temp_dir().join(format!("cubo-preview-bytes-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).expect("create preview dir");
-        for index in 0..23 {
+        for index in 0..5 {
             write_clip(
                 &dir,
                 &format!("clip-{index:02}.mp4"),
-                7 * 1024 * 1024,
+                14 * 1024 * 1024,
                 index as u64,
             );
         }
         let manager = PreviewManager::new(dir.clone());
-        manager.enforce_cache_limit().await;
+        manager.enforce_cache_limit(None).await;
         assert!(!dir.join("clip-00.mp4").exists());
         assert!(dir.join("clip-01.mp4").exists());
         let remaining: u64 = std::fs::read_dir(&dir)

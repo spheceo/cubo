@@ -11,12 +11,17 @@ use bytes::{Buf, Bytes, BytesMut};
 #[derive(Debug)]
 pub enum Fmp4Event {
     Init(Bytes),
+    /// The fragment header, followed by one or more chunks of its mdat box.
     Fragment(Fragment),
+    Media {
+        bytes: Bytes,
+        last: bool,
+    },
 }
 
 #[derive(Debug, Clone)]
 pub struct Fragment {
-    /// `moof` + `mdat` (plus any box ffmpeg put between them).
+    /// `moof` and any boxes before the corresponding `mdat`.
     pub bytes: Bytes,
     /// Decode time of the fragment's first video sample, in seconds on the
     /// output timeline (before the caller removes its timestamp offset).
@@ -42,22 +47,51 @@ pub struct Fmp4Splitter {
     /// Boxes of the fragment being collected (from `moof` onwards).
     fragment: Vec<u8>,
     fragment_times: Option<(f64, f64)>,
+    media_remaining: usize,
 }
 
 /// Upper bound for a single box. A 10 s GOP of 4K HEVC stays far below this;
 /// anything bigger is a corrupt stream, not a fragment.
 const MAX_BOX: u64 = 512 * 1024 * 1024;
+const MAX_METADATA: usize = 8 * 1024 * 1024;
 
 impl Fmp4Splitter {
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Appends bytes read from ffmpeg and returns every completed event.
+    /// Only metadata needs reassembly. Pass mdat through in input-sized
+    /// pieces, even for a many-megabyte GOP, including the box header.
     pub fn push(&mut self, bytes: &[u8]) -> Result<Vec<Fmp4Event>, String> {
         self.buffer.extend_from_slice(bytes);
         let mut events = Vec::new();
-        while let Some((kind, size)) = peek_box(&self.buffer)? {
+        while !self.buffer.is_empty() {
+            if self.media_remaining > 0 {
+                let count = self.media_remaining.min(self.buffer.len());
+                self.media_remaining -= count;
+                events.push(Fmp4Event::Media {
+                    bytes: self.buffer.split_to(count).freeze(),
+                    last: self.media_remaining == 0,
+                });
+                continue;
+            }
+            let Some((kind, size)) = peek_box(&self.buffer)? else { break };
+            if &kind == b"mdat" {
+                let (video_start, video_end) = self
+                    .fragment_times
+                    .take()
+                    .ok_or("media data arrived without a fragment header")?;
+                events.push(Fmp4Event::Fragment(Fragment {
+                    bytes: Bytes::from(std::mem::take(&mut self.fragment)),
+                    video_start,
+                    video_end,
+                }));
+                self.media_remaining = size as usize;
+                continue;
+            }
+            if self.init.len() + self.fragment.len() + size as usize > MAX_METADATA {
+                return Err("fMP4 metadata exceeds the buffer limit".into());
+            }
             if (self.buffer.len() as u64) < size {
                 break;
             }
@@ -65,6 +99,13 @@ impl Fmp4Splitter {
             self.accept(kind, data, &mut events)?;
         }
         Ok(events)
+    }
+
+    pub fn finish(&self) -> Result<(), String> {
+        if self.media_remaining != 0 || self.fragment_times.is_some() || !self.buffer.is_empty() {
+            return Err("truncated fMP4 fragment".into());
+        }
+        Ok(())
     }
 
     fn accept(&mut self, kind: [u8; 4], data: Bytes, events: &mut Vec<Fmp4Event>) -> Result<(), String> {
@@ -90,18 +131,6 @@ impl Fmp4Splitter {
                 }
                 self.fragment_times = Some(self.video_times(&data[8..])?);
                 self.fragment.extend_from_slice(&data);
-            }
-            b"mdat" => {
-                let Some((video_start, video_end)) = self.fragment_times.take() else {
-                    // Media data outside a fragment carries nothing we can place.
-                    return Ok(());
-                };
-                self.fragment.extend_from_slice(&data);
-                events.push(Fmp4Event::Fragment(Fragment {
-                    bytes: Bytes::from(std::mem::take(&mut self.fragment)),
-                    video_start,
-                    video_end,
-                }));
             }
             _ => {
                 if !self.fragment.is_empty() {
@@ -170,7 +199,7 @@ fn peek_box(buffer: &[u8]) -> Result<Option<([u8; 4], u64)>, String> {
         }
         size => u64::from(size),
     };
-    if size < 8 || size > MAX_BOX {
+    if size < (if size32 == 1 { 16 } else { 8 }) || size > MAX_BOX {
         return Err(format!("implausible fMP4 box size {size}"));
     }
     Ok(Some((kind, size)))
@@ -391,6 +420,7 @@ mod tests {
                     eprintln!("fragment {:.3}..{:.3} {} bytes", fragment.video_start, fragment.video_end, fragment.bytes.len());
                     total += fragment.bytes.len();
                 }
+                Fmp4Event::Media { bytes, .. } => total += bytes.len(),
             }
         }
         assert_eq!(total, bytes.len(), "every byte lands in init or a fragment");
@@ -400,6 +430,31 @@ mod tests {
     fn rejects_garbage_sizes() {
         let mut splitter = Fmp4Splitter::new();
         assert!(splitter.push(&[0, 0, 0, 2, b'f', b't', b'y', b'p']).is_err());
+    }
+
+    #[test]
+    fn large_media_is_forwarded_before_the_box_is_complete() {
+        let mut splitter = Fmp4Splitter {
+            init_done: true,
+            fragment_times: Some((0.0, 2.0)),
+            ..Default::default()
+        };
+        let mut chunk = vec![0; 4096];
+        chunk[..4].copy_from_slice(&(16u32 * 1024 * 1024).to_be_bytes());
+        chunk[4..8].copy_from_slice(b"mdat");
+        let mut written = 0;
+        for i in 0..4096 {
+            for event in splitter.push(&chunk).unwrap() {
+                if let Fmp4Event::Media { bytes, last } = event {
+                    assert_eq!(last, i == 4095);
+                    assert_eq!(bytes.len(), chunk.len());
+                    written += bytes.len();
+                }
+            }
+            assert!(splitter.buffer.is_empty());
+            assert_eq!(splitter.finish().is_ok(), i == 4095);
+        }
+        assert_eq!(written, 16 * 1024 * 1024);
     }
 
     fn mp4_box(kind: &[u8; 4], body: Vec<u8>) -> Vec<u8> {
