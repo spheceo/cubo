@@ -374,24 +374,12 @@ impl ChunkTracker {
         );
         let prev_selected = std::mem::replace(&mut self.selected, selected);
 
-        // prev_selected=false and selected=true and have=false: requeue the piece
-        {
-            let mut b = BF::from_boxed_slice(
-                vec![0u8; self.lengths.piece_bitfield_bytes()].into_boxed_slice(),
-            );
-            for idx in self
-                .selected
-                .iter_ones()
-                .filter(|idx| !prev_selected[*idx] && !self.have.as_slice()[*idx])
-            {
-                b.set(idx, true);
-            }
-
-            for idx in b.iter_ones() {
-                #[allow(clippy::cast_possible_truncation)]
-                if let Some(idx) = self.lengths.validate_piece_index(idx as u32) {
-                    self.mark_piece_broken_if_not_have(idx);
-                }
+        // Selection can change while a peer is still writing a piece.
+        // Preserve the blocks it already delivered. Only a failed or
+        // abandoned transfer should clear those completion bits.
+        for idx in self.selected.iter_ones() {
+            if !prev_selected[idx] && !self.have.as_slice()[idx] {
+                self.queue_pieces.set(idx, true);
             }
         }
 

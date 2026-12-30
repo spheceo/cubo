@@ -512,6 +512,21 @@ export function streamKey(stream: Stream): string {
   return `${stream.infoHash}:${stream.fileIdx ?? 'auto'}`;
 }
 
+/** The first playable source can win from the middle of the list. Prefer
+ * the following candidates, then revisit earlier racers that never failed.
+ * Preparing and choosing a backup must agree about this order. */
+export function playbackBackups(
+  sources: Stream[],
+  activeHash: string | undefined,
+  failed: ReadonlySet<string>,
+  audio: AudioTarget,
+): Stream[] {
+  const index = sources.findIndex((source) => source.infoHash === activeHash);
+  const ordered = index < 0 ? sources : [...sources.slice(index + 1), ...sources.slice(0, index)];
+  return ordered.filter((source) => source.infoHash !== activeHash
+    && !failed.has(source.infoHash) && isAutomaticSource(source, audio));
+}
+
 /** Automatic playback needs the feature soundtrack and a proper flat-picture
  * release. Untagged audio is eligible because most releases omit the language. */
 export function isAutomaticSource(stream: Stream, nativeLanguage: AudioTarget): boolean {

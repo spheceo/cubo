@@ -27,7 +27,7 @@ use crate::mkv_index::{self, ByteSource, MkvIndex};
 use crate::mkv_index::subtitles::{CaptionIndex, TextTrack, Window as CaptionWindow};
 use crate::mp4_index::{self, ByteMap};
 use crate::remuxer::{RemuxInput, RemuxStatus, Remuxer, VideoTranscode};
-use crate::segment_plan::SegmentPlan;
+use crate::segment_plan::{GRID_SECONDS, SegmentPlan};
 use crate::source_memory::{SourceMemory, MAX_PEERS};
 use crate::store::{CacheEntry, CoreStore};
 use crate::transcode::{AudioTrack, MediaProbe, TranscodeManager};
@@ -46,13 +46,17 @@ const MEDIA_CACHE_ENTRIES: usize = 64;
 const MAX_IDLE_TORRENTS: usize = 6;
 /// Shared by every reader of a torrent, including episodes in a pack.
 const PLAYBACK_WINDOW: u64 = 192 * 1024 * 1024;
+/// Leave at least 32 MiB and two pieces for alignment, rewinds and
+/// in-flight writes. The converter still keeps its own smaller lead.
+const RESERVE_BYTES: u64 = PLAYBACK_WINDOW - 32 * 1024 * 1024;
+const RESERVE_SECONDS: f64 = 270.0;
 const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(60);
 /// A session nobody has heard from in this long is closed. The client
 /// heartbeats every few seconds even while paused, so this only fires
 /// after the tab is gone.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
-/// A remux that has had room to convert but received no source data for
-/// this long means the swarm stopped delivering.
+/// Give a stalled viewer this long to recover. Time spent watching
+/// previously converted video does not count as a stall.
 const STALL_FAILURE: Duration = Duration::from_secs(120);
 /// How long a closed session's torrent keeps its peers before pausing, in
 /// case the client opens a replacement session on the same source.
@@ -70,6 +74,10 @@ const PREFETCH_PREVIEW_WARM_BYTES: u64 = 8 * 1024 * 1024;
 /// How much of the movie playback needs to get going, and at most.
 const OPENING_SECONDS: f64 = 6.0;
 const OPENING_MAX_BYTES: u64 = 24 * 1024 * 1024;
+/// Preserve enough already verified footage for peers to reconnect after
+/// reopening a title. Never use this larger budget for network warm-ups.
+const RESUME_SECONDS: f64 = 30.0;
+const RESUME_MAX_BYTES: u64 = 64 * 1024 * 1024;
 const PREFETCH_PAUSE_GRACE: Duration = Duration::from_secs(20);
 /// End of an MKV fetched along with its header: room for the keyframe index
 /// of a long film.
@@ -167,6 +175,10 @@ struct Source {
 }
 
 impl Source {
+    fn piece_bytes(&self) -> Option<u32> {
+        self.handle.with_metadata(|m| m.lengths().default_piece_length()).ok()
+    }
+
     fn file_complete(&self) -> bool {
         self.handle
             .stats()
@@ -220,6 +232,9 @@ struct Inner {
     video_transcode: bool,
     timeline: Timeline,
     last_seen: Instant,
+    /// None before the first media response. Heartbeats keep a session
+    /// alive even while the picture is stopped, so last_seen cannot tell.
+    last_progress: Option<Instant>,
     position: f64,
     playing: bool,
     next_torrent: Option<(usize, Instant)>,
@@ -245,6 +260,9 @@ pub struct PlaybackSession {
 pub struct TorrentProgress {
     pub progress_bytes: u64,
     pub total_bytes: u64,
+    /// The unit that must finish downloading before new media is readable.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub piece_bytes: Option<u32>,
     pub download_mbps: f64,
     pub peers: u32,
     pub finished: bool,
@@ -269,6 +287,9 @@ pub struct SessionStatus {
     pub file_index: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub file_name: Option<String>,
+    /// The selected file only. The torrent can cover several seasons.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file_bytes: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub torrent: Option<TorrentProgress>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -323,6 +344,33 @@ impl PlaybackSession {
 
     pub fn is_live(&self) -> bool {
         self.update(|inner| !matches!(inner.phase, Phase::Failed | Phase::Closed))
+    }
+
+    /// A speculative probe can occupy both the header and index readers
+    /// for a minute on a slow swarm. Let the current episode go first.
+    pub fn can_warm_next(&self) -> bool {
+        let Some((source, duration, position, remuxer)) = self.update(|inner| {
+            if inner.phase != Phase::Ready || !inner.playing || inner.timeline.first_media_ms.is_none() {
+                return None;
+            }
+            Some((inner.source.clone()?, inner.duration, inner.position, inner.remuxer.clone()))
+        }) else { return false };
+        let stats = source.handle.stats();
+        if stats.finished {
+            return true;
+        }
+        let rate = stats.live.map_or(0.0, |live| live.download_speed.mbps);
+        let duration = duration.unwrap_or_default();
+        let needed = if duration > 0.0 {
+            source.file_len as f64 / duration / (1024.0 * 1024.0)
+        } else {
+            0.0
+        };
+        let lead = remuxer.map(|r| {
+            let status = r.status();
+            (status.ready_ahead_seconds, status.starved_seconds)
+        });
+        spare_bandwidth(rate, needed, duration - position, lead)
     }
 
     /// Every byte of the playing file is on disk, so playing it writes
@@ -392,20 +440,6 @@ impl PlaybackSession {
         self.update(|inner| inner.remuxer.clone())
     }
 
-    pub fn heartbeat(&self, position: f64, playing: bool) {
-        let remuxer = self.update(|inner| {
-            inner.last_seen = Instant::now();
-            if position.is_finite() && position >= 0.0 {
-                inner.position = position;
-            }
-            inner.playing = playing;
-            inner.remuxer.clone()
-        });
-        if let Some(remuxer) = remuxer {
-            remuxer.set_playhead(position);
-        }
-    }
-
     /// The first media bytes the player actually received.
     pub fn note_media_served(&self) {
         let elapsed = self.elapsed_ms();
@@ -413,6 +447,7 @@ impl PlaybackSession {
             inner.last_seen = Instant::now();
             if inner.timeline.first_media_ms.is_none() {
                 inner.timeline.first_media_ms = Some(elapsed);
+                inner.last_progress = Some(inner.last_seen);
                 true
             } else {
                 false
@@ -992,6 +1027,7 @@ impl SessionManager {
                 video_transcode: false,
                 timeline: Timeline::default(),
                 last_seen: Instant::now(),
+                last_progress: None,
                 position: request.resume_seconds.unwrap_or(0.0).max(0.0),
                 playing: false,
                 next_torrent: None,
@@ -1040,6 +1076,7 @@ impl SessionManager {
                 inner.timeline.first_media_ms.is_some(),
             )
         });
+        let grid = remuxer.as_ref().is_some_and(|r| !r.plan().is_exact());
         if let Some(remuxer) = remuxer {
             remuxer.close();
         }
@@ -1066,7 +1103,7 @@ impl SessionManager {
         // same torrent), and so does a prefetch still warming it.
         if let Some(source) = source {
             self.remember_peers(&source);
-            let position = session.update(|inner| inner.position);
+            let (position, duration) = session.update(|inner| (inner.position, inner.duration));
             // Maintenance also respects the handoff grace while a new
             // session attaches or the old one saves its resume pieces.
             let deadline = Instant::now() + PAUSE_GRACE;
@@ -1076,8 +1113,10 @@ impl SessionManager {
                 .entry(source.torrent_id)
                 .and_modify(|until| *until = (*until).max(deadline))
                 .or_insert(deadline);
-            if served && position > 0.0 {
-                self.keep_resume(&source, position).await;
+            // The player restarts a title within three seconds of the
+            // end. Keep that space for the next episode's resume.
+            if served && position > 0.0 && duration.is_none_or(|end| position + 3.0 < end) {
+                self.keep_resume(&source, position, grid).await;
             }
             let manager = self.clone();
             tokio::spawn(async move {
@@ -1157,8 +1196,13 @@ impl SessionManager {
                 continue;
             }
             if let Some(remuxer) = remuxer {
-                let starved = remuxer.status().starved_seconds.unwrap_or(0.0);
-                if starved > STALL_FAILURE.as_secs_f64() {
+                let status = remuxer.status();
+                if session.update(|inner| stall_expired(
+                    status.starved_seconds,
+                    status.ready_ahead_seconds,
+                    inner.playing,
+                    inner.last_progress.map(|at| at.elapsed()),
+                )) {
                     session.fail(Failure::new(
                         "stalled",
                         "The source stopped sending data.",
@@ -1212,6 +1256,7 @@ impl SessionManager {
             TorrentProgress {
                 progress_bytes: stats.progress_bytes,
                 total_bytes: stats.total_bytes,
+                piece_bytes: source.piece_bytes(),
                 download_mbps,
                 peers,
                 finished: stats.finished,
@@ -1227,6 +1272,7 @@ impl SessionManager {
             info_hash: source.as_ref().map(|source| source.info_hash.clone()),
             file_index: source.as_ref().map(|source| source.file_index),
             file_name: source.as_ref().map(|source| source.file_name.clone()),
+            file_bytes: source.as_ref().map(|source| source.file_len),
             torrent,
             remux: remuxer.map(|remuxer| remuxer.status()),
             audio_tracks,
@@ -1583,6 +1629,62 @@ impl SessionManager {
         }
     }
 
+    /// Only extend background demand once frames have reached the viewer
+    /// and their playhead is advancing. The first heartbeat also fires
+    /// during startup, when a viewer may still be waiting for media.
+    /// Return the predicted point of exhaustion only when a playing
+    /// session is running out of converted video and has lost its input.
+    pub fn heartbeat(&self, session: &PlaybackSession, position: f64, playing: bool) -> Option<f64> {
+        let (remuxer, source, advancing) = session.update(|inner| {
+            inner.last_seen = Instant::now();
+            let advancing = playing && inner.playing && inner.timeline.first_media_ms.is_some()
+                && (0.25..=15.0).contains(&(position - inner.position));
+            if position.is_finite() && position >= 0.0 {
+                if inner.last_progress.is_some()
+                    && (!inner.playing || (position - inner.position).abs() >= 0.25)
+                {
+                    inner.last_progress = Some(inner.last_seen);
+                }
+                inner.position = position;
+            }
+            inner.playing = playing;
+            (inner.remuxer.clone(), inner.source.clone(), advancing)
+        });
+        if let Some(remuxer) = &remuxer {
+            remuxer.set_playhead(position);
+        }
+        let source = source?;
+        if source.file_len > PLAYBACK_WINDOW {
+            let reserve = if advancing {
+                let key = format!("{}:{}", source.info_hash, source.file_index);
+                let map = self.byte_maps.lock().unwrap().get(&key).cloned();
+                match (map, source.piece_bytes()) {
+                    (Some(map), Some(piece)) => playback_reserve(&map, position, source.file_len, piece),
+                    _ => 0..0,
+                }
+            } else {
+                0..0
+            };
+            source.handle.set_stream_reserve(source.file_index, reserve);
+        }
+        if !advancing {
+            return None;
+        }
+        let remuxer = remuxer?;
+        let status = remuxer.status();
+        let end = position + status.ready_ahead_seconds;
+        if status.starved_seconds? < 20.0 || !(1.0..=20.0).contains(&status.ready_ahead_seconds)
+            || end + 5.0 >= remuxer.plan().duration()
+        {
+            return None;
+        }
+        // Warming another source must not compete with a slow but active
+        // transfer. Recheck at the player before actually switching.
+        let stats = source.handle.stats();
+        (!stats.finished && stats.live.is_none_or(|s| s.download_speed.mbps == 0.0))
+            .then_some(end)
+    }
+
     /// Stretches of the session's file already on disk, in movie seconds.
     /// Downloaded pieces are mapped through the file's keyframe index, so
     /// the player's bar shows what is really fetched ahead — browsers only
@@ -1889,7 +1991,7 @@ impl SessionManager {
             let started = Instant::now();
             let result = manager.run_prefetch(&key, &request, resolving).await;
             match result {
-                Ok((source, duration)) => {
+                Ok((source, duration, grid)) => {
                     manager.remember_peers(&source);
                     let playing = manager.live_info_hashes().contains(&source.info_hash);
                     let previous = request
@@ -1934,7 +2036,7 @@ impl SessionManager {
                         // the torrent mid-warm-up.
                         // A title left part-way is warmed where it goes on.
                         let range = match request.resume_seconds.filter(|seconds| *seconds > 0.0) {
-                            Some(seconds) => manager.opening_range(&source, seconds).await,
+                            Some(seconds) => manager.opening_range(&source, seconds, grid).await,
                             None => None,
                         };
                         manager
@@ -1948,7 +2050,7 @@ impl SessionManager {
                         if let Some(position) =
                             request.resume_seconds.filter(|seconds| *seconds > 0.0)
                         {
-                            manager.keep_resume(&source, position).await;
+                            manager.keep_resume(&source, position, grid).await;
                         }
                         let deadline = Instant::now() + PREFETCH_PAUSE_GRACE;
                         manager
@@ -2040,12 +2142,12 @@ impl SessionManager {
 
     /// What playback at `seconds` reads first. An MP4's map is read beside
     /// everything else, so it may take a moment to appear.
-    async fn opening_range(&self, source: &Source, seconds: f64) -> Option<std::ops::Range<u64>> {
+    async fn opening_range(&self, source: &Source, seconds: f64, grid: bool) -> Option<std::ops::Range<u64>> {
         let key = format!("{}:{}", source.info_hash, source.file_index);
         for _ in 0..30 {
             let map = self.byte_maps.lock().unwrap().get(&key).cloned();
             if let Some(map) = map {
-                return opening_bytes(&map, seconds);
+                return opening_bytes(&map, seconds, grid);
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
@@ -2055,23 +2157,18 @@ impl SessionManager {
     /// Save just enough verified data around the playhead for a warm
     /// restart. A missing piece is never a reason to block closing or to
     /// start a download. Small files are already in regular storage.
-    async fn keep_resume(&self, source: &Source, seconds: f64) {
+    async fn keep_resume(&self, source: &Source, seconds: f64, grid: bool) {
         if source.file_len <= PLAYBACK_WINDOW {
             return;
         }
         let key = format!("{}:{}", source.info_hash, source.file_index);
         let map = self.byte_maps.lock().unwrap().get(&key).cloned();
         let Some(map) = map else { return };
-        let Some(opening) = opening_bytes(&map, seconds) else { return };
-        let start = opening.start.saturating_sub(4 * 1024 * 1024);
-        let end = opening
-            .end
-            .saturating_add(8 * 1024 * 1024)
-            .min(source.file_len);
+        let Some(range) = resume_bytes(&map, seconds, grid, source.file_len) else { return };
         let handle = source.handle.clone();
         let file = source.file_index;
         if let Ok(Err(error)) = tokio::task::spawn_blocking(move || {
-            handle.persist_stream_range(file, start..end)
+            handle.persist_stream_range(file, range)
         }).await {
             tracing::debug!(target: "session", %error, "could not retain resume pieces");
         }
@@ -2156,7 +2253,7 @@ impl SessionManager {
         key: &str,
         request: &CreateSessionRequest,
         resolving: Option<tokio::sync::OwnedMutexGuard<()>>,
-    ) -> Result<(Source, Option<f64>), Failure> {
+    ) -> Result<(Source, Option<f64>, bool), Failure> {
         let source = self
             .resolve(request, request.media_key.clone(), request.title.clone(), "prefetch")
             .await?;
@@ -2181,19 +2278,91 @@ impl SessionManager {
             .as_ref()
             .and_then(|index| index.duration_seconds)
             .or(probe.duration_seconds);
-        Ok((source, duration))
+        let grid = index.is_none() && !request.native
+            && (probe.interlaced || request.transcode_video
+                || matches!(choose_mode(&probe, &source.file_name, request.hevc), Ok(Mode::Hls)));
+        Ok((source, duration, grid))
     }
 }
 
-/// The part of the file that playback opening at `seconds` reads first.
-fn opening_bytes(map: &ByteMap, seconds: f64) -> Option<std::ops::Range<u64>> {
-    let from = map.partition_point(|(time, _)| *time <= seconds).checked_sub(1)?;
+/// A blocked read can start minutes before playback stops. Allow the
+/// last peer to reconnect after the reserve is consumed. Before first
+/// media there is no progress clock and the converter timeout suffices.
+fn stall_expired(starved: Option<f64>, ready: f64, playing: bool, since_progress: Option<Duration>) -> bool {
+    ready < 1.0
+        && starved.is_some_and(|seconds| seconds > STALL_FAILURE.as_secs_f64())
+        && since_progress.is_none_or(|elapsed| playing && elapsed > STALL_FAILURE)
+}
+
+/// A second reader can take half the bandwidth of a shared swarm. A
+/// source that only just keeps up needs the whole link until its ending
+/// is converted. An idle converter already holding its lead can share.
+fn spare_bandwidth(rate: f64, needed: f64, remaining: f64, lead: Option<(f64, Option<f64>)>) -> bool {
+    if let Some((ready, starved)) = lead {
+        if remaining > 0.0 && ready + 0.1 >= remaining {
+            return true;
+        }
+        if ready < 5.0 || starved.is_some_and(|s| s > 3.0) {
+            return false;
+        }
+        if rate == 0.0 {
+            return starved.is_none();
+        }
+    }
+    rate == 0.0 || rate >= 2.0 * needed
+}
+
+/// Budget raw bytes relative to the playhead, not the reader: the
+/// converter and the HTTP stack can already be minutes ahead of it.
+fn playback_reserve(map: &[(f64, u64)], seconds: f64, file_len: u64, piece_bytes: u32) -> std::ops::Range<u64> {
+    let piece = u64::from(piece_bytes);
+    // The streaming storage falls back to ordinary files below eight slots.
+    if piece == 0 || PLAYBACK_WINDOW / piece < 8 {
+        return 0..0;
+    }
+    let Some(first) = map.partition_point(|(time, _)| *time <= seconds).checked_sub(1) else {
+        return 0..0;
+    };
+    let start = map[first].1;
+    let end = map.partition_point(|(time, _)| *time < seconds + RESERVE_SECONDS);
+    let end = map.get(end).map_or(file_len, |(_, offset)| *offset);
+    let budget = RESERVE_BYTES.min(PLAYBACK_WINDOW - 2 * piece);
+    let end = end.min(file_len).min(start.saturating_add(budget));
+    if start < end { start..end } else { 0..0 }
+}
+
+/// A grid remux seeks to the keyframe *before the cell*, even if the
+/// playhead has crossed another keyframe since then. It needs the next
+/// boundary too, to finish the first segment. Direct and indexed sources
+/// can start at the keyframe immediately before the requested position.
+fn opening_bytes(map: &[(f64, u64)], seconds: f64, grid: bool) -> Option<std::ops::Range<u64>> {
+    let mut seek = seconds;
+    let mut until = seconds + OPENING_SECONDS;
+    if grid {
+        seek = (seconds / GRID_SECONDS).floor() * GRID_SECONDS;
+        until = until.max(seek + GRID_SECONDS);
+    }
+    let from = map.partition_point(|(time, _)| *time <= seek).checked_sub(1)?;
     let start = map[from].1;
+    let limit = start.saturating_add(OPENING_MAX_BYTES);
     let end = map[from..]
         .iter()
-        .find(|(time, _)| *time >= seconds + OPENING_SECONDS)
-        .map_or(start + OPENING_MAX_BYTES, |(_, offset)| *offset);
-    (end > start).then(|| start..end.min(start + OPENING_MAX_BYTES))
+        .find(|(time, _)| *time >= until)
+        .map_or(limit, |(_, offset)| *offset);
+    (end > start).then(|| start..end.min(limit))
+}
+
+/// Persist only what is already verified. For a grid, the converter
+/// publishes a cell when it sees the following fragment, which requires
+/// input through one more keyframe. Include the audio interleave margins.
+fn resume_bytes(map: &[(f64, u64)], seconds: f64, grid: bool, file_len: u64) -> Option<std::ops::Range<u64>> {
+    let opening = opening_bytes(map, seconds, grid)?;
+    let start = opening.start.saturating_sub(4 * 1024 * 1024);
+    let after = map.partition_point(|(time, _)| *time < seconds + RESUME_SECONDS);
+    let end = map.get(after + usize::from(grid)).map_or(file_len, |(_, offset)| *offset);
+    let end = end.max(opening.end).saturating_add(8 * 1024 * 1024)
+        .min(file_len).min(start.saturating_add(RESUME_MAX_BYTES));
+    (end > start).then_some(start..end)
 }
 
 /// Which movie-time stretches are on disk, given the torrent's piece bitmap.
@@ -2407,6 +2576,81 @@ mod tests {
             format_name: Some(format.into()),
             chapters: vec![],
         }
+    }
+
+    #[test]
+    fn next_episode_yields_to_a_slow_swarm_until_the_current_one_recovers() {
+        assert!(!spare_bandwidth(0.09, 0.59, 179.0, Some((91.0, None))));
+        assert!(!spare_bandwidth(0.0, 0.59, 120.0, Some((55.0, Some(40.0)))));
+        assert!(!spare_bandwidth(0.0, 0.59, 120.0, Some((24.0, Some(0.5)))));
+        assert!(!spare_bandwidth(2.0, 0.59, 90.0, Some((2.0, Some(0.0)))));
+        assert!(!spare_bandwidth(0.64, 0.59, 166.0, Some((30.0, Some(0.0)))));
+        assert!(spare_bandwidth(3.46, 0.59, 109.0, Some((99.7, Some(0.0)))));
+        assert!(spare_bandwidth(0.0, 0.59, 160.0, Some((95.0, None))));
+        assert!(spare_bandwidth(0.09, 0.59, 50.0, Some((50.0, None))));
+        assert!(!spare_bandwidth(0.09, 0.59, 120.0, None));
+        assert!(spare_bandwidth(1.2, 0.59, 120.0, None));
+    }
+
+    #[test]
+    fn grid_resume_includes_the_converter_seek_and_closing_keyframe() {
+        const MIB: u64 = 1024 * 1024;
+        // A seek to 38:08 starts cell 228 at 38:00. The first keyframe
+        // *after* the boundary is already too late for the input seek.
+        let map = vec![
+            (2278.0, MIB),
+            (2282.0, 5 * MIB),
+            (2286.0, 9 * MIB),
+            (2290.0, 13 * MIB),
+            (2294.0, 17 * MIB),
+        ];
+        assert_eq!(opening_bytes(&map, 2287.976, true), Some(MIB..17 * MIB));
+        assert_eq!(opening_bytes(&map, 2280.1, true), Some(MIB..13 * MIB));
+        assert_eq!(opening_bytes(&map, 2287.976, false), Some(9 * MIB..17 * MIB));
+        assert_eq!(opening_bytes(&map, 2277.0, true), None);
+        assert_eq!(opening_bytes(&map, 2299.0, true), Some(13 * MIB..13 * MIB + OPENING_MAX_BYTES));
+    }
+
+    #[test]
+    fn saving_a_resume_has_room_for_reconnection_but_never_grows_the_title_warm_up() {
+        const MIB: u64 = 1024 * 1024;
+        let map: ByteMap = (0..=26).map(|i| (i as f64 * 10.0 + 0.1, i * 10 * MIB)).collect();
+        // Just two seconds left in the first grid cell. Retaining only
+        // that cell makes a fast first frame followed by another wait.
+        let saved = resume_bytes(&map, 128.0, true, 270 * MIB).unwrap();
+        assert_eq!(saved.start, 106 * MIB);
+        assert_eq!(saved.end - saved.start, RESUME_MAX_BYTES);
+        assert_eq!(opening_bytes(&map, 128.0, true), Some(110 * MIB..134 * MIB));
+        assert_eq!(resume_bytes(&map, 250.0, true, 270 * MIB).unwrap().end, 270 * MIB);
+        assert_eq!(resume_bytes(&map, 250.0, true, 210 * MIB), None);
+    }
+
+    #[test]
+    fn an_early_blocked_read_does_not_spend_the_viewers_reconnect_time() {
+        let recent = Some(Duration::from_secs(30));
+        let stopped = Some(Duration::from_secs(121));
+        assert!(!stall_expired(Some(240.0), 0.13, true, recent));
+        assert!(!stall_expired(Some(240.0), 0.13, false, stopped));
+        assert!(!stall_expired(Some(240.0), 16.0, true, stopped));
+        assert!(!stall_expired(None, 0.0, true, stopped));
+        assert!(!stall_expired(Some(5.0), 0.0, true, stopped));
+        assert!(stall_expired(Some(240.0), 0.13, true, stopped));
+        assert!(stall_expired(Some(121.0), 0.0, false, None));
+    }
+
+    #[test]
+    fn playback_reserve_respects_time_bytes_and_end_of_file() {
+        const MIB: u64 = 1024 * 1024;
+        const PIECE: u32 = 16 * 1024 * 1024;
+        let map: ByteMap = (0..=200).map(|i| (i as f64 * 5.0, i * 2 * MIB)).collect();
+        assert_eq!(playback_reserve(&map, 20.0, 400 * MIB, PIECE), 8 * MIB..116 * MIB);
+        assert_eq!(playback_reserve(&map, 998.0, 400 * MIB, PIECE), 398 * MIB..400 * MIB);
+        let high_rate: ByteMap = (0..=200).map(|i| (i as f64, i * 3 * MIB)).collect();
+        assert_eq!(playback_reserve(&high_rate, 11.5, 600 * MIB, PIECE), 33 * MIB..193 * MIB);
+        assert_eq!(playback_reserve(&high_rate, 0.0, 600 * MIB, 24 << 20), 0..144 * MIB);
+        assert!(playback_reserve(&high_rate, 0.0, 600 * MIB, 32 << 20).is_empty());
+        assert!(playback_reserve(&map, 998.0, 200 * MIB, PIECE).is_empty());
+        assert!(playback_reserve(&[], 0.0, 300 * MIB, PIECE).is_empty());
     }
 
     #[test]

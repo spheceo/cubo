@@ -3,7 +3,7 @@ use std::{
         Arc,
         atomic::{AtomicU32, AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use backon::{BackoffBuilder, ExponentialBackoff, ExponentialBuilder};
@@ -63,7 +63,8 @@ fn backoff() -> ExponentialBackoff {
 #[derive(Debug)]
 pub(crate) struct PeerStats {
     pub counters: Arc<PeerCountersAtomic>,
-    pub backoff: ExponentialBackoff,
+    backoff: ExponentialBackoff,
+    stream_retry_until: Option<Instant>,
 }
 
 impl Default for PeerStats {
@@ -71,6 +72,7 @@ impl Default for PeerStats {
         Self {
             counters: Arc::new(Default::default()),
             backoff: backoff(),
+            stream_retry_until: None,
         }
     }
 }
@@ -78,5 +80,38 @@ impl Default for PeerStats {
 impl PeerStats {
     pub fn reset_backoff(&mut self) {
         self.backoff = backoff();
+        // Called only for contributors to a successfully verified piece.
+        // Bound the grace to one playback reserve, including time spent
+        // waiting on connections. Failed retries never extend it.
+        self.stream_retry_until = Some(Instant::now() + Duration::from_secs(270));
     }
+
+    pub fn next_retry(&mut self, isolated_stream: bool) -> Option<Duration> {
+        if isolated_stream && self.stream_retry_until.is_some_and(|until| Instant::now() < until) {
+            // Keep the initial jittered delay. The normal 10s, 60s,
+            // 360s progression can outlast the entire playback reserve.
+            return backoff().next();
+        }
+        self.backoff.next()
+    }
+}
+
+#[test]
+fn short_retries_require_a_verified_contributor_and_an_isolated_reader() {
+    let mut stats = PeerStats::default();
+    let short = |delay: Option<Duration>| delay.unwrap() < Duration::from_secs(60);
+    assert!(short(stats.next_retry(true)));
+    assert!(!short(stats.next_retry(true)), "an unproven peer backs off");
+    stats.reset_backoff();
+    assert!(short(stats.next_retry(false)));
+    assert!(!short(stats.next_retry(false)), "normal swarms still back off");
+    stats.reset_backoff();
+    let deadline = stats.stream_retry_until;
+    for _ in 0..10 {
+        assert!(short(stats.next_retry(true)));
+        assert_eq!(stats.stream_retry_until, deadline);
+    }
+    stats.stream_retry_until = Some(Instant::now());
+    assert!(short(stats.next_retry(true)));
+    assert!(!short(stats.next_retry(true)), "retries are bounded");
 }

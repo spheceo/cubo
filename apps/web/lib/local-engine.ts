@@ -599,9 +599,13 @@ export interface PlaybackSessionStatus {
   infoHash?: string;
   fileIndex?: number;
   fileName?: string;
+  /** Size of this episode, which can be much smaller than its season pack. */
+  fileBytes?: number;
   torrent?: {
     progressBytes: number;
     totalBytes: number;
+    /** Verification releases a whole piece at a time. */
+    pieceBytes?: number;
     downloadMbps: number;
     peers: number;
     finished: boolean;
@@ -626,6 +630,7 @@ export interface PlaybackSessionStatus {
     initializedMs?: number;
     probedMs?: number;
     readyMs?: number;
+    downloadedBytesAtReady?: number;
     firstMediaMs?: number;
   };
 }
@@ -765,14 +770,20 @@ export async function waitForSession(
   {
     signal,
     onStatus,
-  }: { signal?: AbortSignal; onStatus?: (status: PlaybackSessionStatus) => void } = {},
+    acceptReady,
+  }: {
+    signal?: AbortSignal;
+    onStatus?: (status: PlaybackSessionStatus) => void;
+    /** A race can keep its backups until a ready converter produces media. */
+    acceptReady?: (status: PlaybackSessionStatus) => boolean;
+  } = {},
 ): Promise<PlaybackSessionStatus> {
   let attempts = 0;
   for (;;) {
     signal?.throwIfAborted();
     const status = await getSession(engine, id, signal);
     onStatus?.(status);
-    if (status.phase === 'ready') return status;
+    if (status.phase === 'ready' && (!acceptReady || acceptReady(status))) return status;
     if (status.phase === 'failed' || status.phase === 'closed') {
       const message = status.error?.message ?? 'The stream failed';
       if (status.error?.code === 'disk_full') throw new InsufficientStorageError(message);
@@ -785,15 +796,15 @@ export async function waitForSession(
 }
 
 /** Tells Core where the viewer is. Drives how far ahead Core converts and
- *  keeps the session alive while paused. Returns the stretches of the movie
- *  already on disk (absolute seconds), or null from Cores that don't say. */
+ *  keeps the session alive while paused. Newer Cores can also suggest
+ *  where to warm a backup if the current source has stopped delivering. */
 export async function heartbeatSession(
   engine: LocalEngineConnection,
   id: string,
   positionSeconds: number,
   playing: boolean,
   signal?: AbortSignal,
-): Promise<{ start: number; end: number }[] | null> {
+): Promise<{ ranges: { start: number; end: number }[]; backupAtSeconds?: number } | null> {
   const response = await engineFetch(engine, `/v1/sessions/${encodeURIComponent(id)}/heartbeat`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -802,14 +813,18 @@ export async function heartbeatSession(
   });
   if (response.status === 404 || response.status === 401) throw new SessionGoneError('The playback session ended.');
   if (response.status !== 200) return null;
-  const body = (await response.json().catch(() => null)) as { availableRanges?: unknown } | null;
+  const body = (await response.json().catch(() => null)) as {
+    availableRanges?: unknown;
+    backupAtSeconds?: number;
+  } | null;
   if (!Array.isArray(body?.availableRanges)) return null;
-  return body.availableRanges
+  const ranges = body.availableRanges
     .filter(
       (range): range is [number, number] =>
         Array.isArray(range) && Number.isFinite(range[0]) && Number.isFinite(range[1]),
     )
     .map(([start, end]) => ({ start, end }));
+  return { ranges, backupAtSeconds: Number.isFinite(body.backupAtSeconds) ? body.backupAtSeconds : undefined };
 }
 
 export async function sessionSubtitleWindow(

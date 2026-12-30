@@ -142,7 +142,7 @@ pub trait TorrentStorage: Send + Sync {
 
     /// Reserve physical space before the first bytes of a piece are written.
     /// Returning false asks the torrent to requeue the piece without failing.
-    fn try_reserve_piece(&self, _piece_index: ValidPieceIndex) -> anyhow::Result<bool> {
+    fn try_reserve_piece(&self, _piece_index: ValidPieceIndex, _have_bytes: u64) -> anyhow::Result<bool> {
         Ok(true)
     }
 
@@ -232,8 +232,8 @@ impl<U: TorrentStorage + ?Sized> TorrentStorage for Box<U> {
         (**self).window_metadata()
     }
 
-    fn try_reserve_piece(&self, piece_index: ValidPieceIndex) -> anyhow::Result<bool> {
-        (**self).try_reserve_piece(piece_index)
+    fn try_reserve_piece(&self, piece_index: ValidPieceIndex, have_bytes: u64) -> anyhow::Result<bool> {
+        (**self).try_reserve_piece(piece_index, have_bytes)
     }
 
     fn take_evicted_pieces(&self) -> Vec<ValidPieceIndex> {

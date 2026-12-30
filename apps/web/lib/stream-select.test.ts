@@ -7,6 +7,7 @@ import {
   isAccessibilityRelease,
   isAutomaticSource,
   isOversizedStream,
+  playbackBackups,
   rankFastPreviewStreams,
   rankPreviewStreams,
   rankStreams,
@@ -24,6 +25,19 @@ const pack: Stream = {
   ...single, infoHash: 'pack', title: 'The.Gentlemen.S02.COMPLETE.1080p',
   sizeBytes: 3_900_000_000, seeders: 100,
 };
+
+test('a backup can come from a cancelled earlier racer when the rest are unusable', () => {
+  const failed = { ...single, infoHash: 'failed' };
+  const unsuitable = { ...single, infoHash: 'big', sizeBytes: AUTO_PLAY_MAX_BYTES * 2 };
+  const next = { ...single, infoHash: 'next' };
+  const sources = [single, pack, { ...pack, fileIdx: 2 }, failed, unsuitable, next];
+  const errors = new Set(['failed']);
+  assert.deepEqual(playbackBackups(sources, 'pack', errors, null), [next, single]);
+  errors.add('next');
+  assert.deepEqual(playbackBackups(sources, 'pack', errors, null), [single]);
+  errors.add('single');
+  assert.deepEqual(playbackBackups(sources, 'pack', errors, null), []);
+});
 
 test('a selected episode filename does not hide explicit season-pack metadata', () => {
   assert.equal(seasonPackRank(pack, episode), 2);

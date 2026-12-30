@@ -49,6 +49,37 @@ lists recipes. `just dev` starts Cubo Core (`cargo run -p cubo-cli -- serve
 - `just test-cache-ui` builds the web app and checks the cache controls in
   Chrome at desktop and phone sizes. Set `CHROME_BIN` to use a local Chromium
   executable. The test intercepts all requests and runs without a live Core.
+- `just test-playback-ui` builds the app, generates 1080p fixtures with
+  ffmpeg and plays them in Chrome against a new loopback Core. It needs
+  H.264 playback, an ffmpeg build with libx264, and about 2 GiB free
+  in `TMPDIR`. Set `CHROME_BIN` for Chromium. Each case has its own
+  1 GiB download budget. A local relay controls the seeder's speed.
+  The reported download peak excludes converted segments. Use a scratch
+  directory on disk for long runs.
+  - Run a single case with `just test-playback-ui stale`, `resume`,
+    `recovered`, `fallback`, `outage`, `slowdown` or `paced`. The default
+    runs all seven. The two longest run for 330 seconds each in real
+    time. The paced case limits a 16 MiB piece source to 655 KiB/s to
+    catch an interruption immediately after a cold resume.
+  - `CUBO_LAB_SECONDS=2650` reproduces a resume around 38:08 with
+    longer fixtures. Allow 7 GiB of temporary space for the full set.
+    `just test-playback-ui full` separately plays one 44-minute episode
+    to the end with a slowdown at 27:50.
+  - `CUBO_LAB_OUTAGE_SECONDS=232 just test-playback-ui outage` stops
+    the only peer for 232 seconds after 82 seconds of playback. The
+    default outage is 140 seconds. The test continues for at least a
+    minute after the peer is available again.
+  - `just test-playback-ui handoff` resumes a slow two-episode pack
+    about six minutes before the end. It checks that Core defers and
+    then accepts a next-episode warm-up, the player advances automatically,
+    and the next episode plays beyond the prefetched opening.
+  - `just test-playback-ui season` plays two full 44-minute H.264 episodes
+    in a pack at 2,300 KiB/s. Each episode includes a 140-second outage
+    and two slowdowns to 96 KiB/s. It reports the transition time,
+    checks both end positions and records dropped frames per episode.
+    Allow 95 minutes and 3 GiB of temporary space on disk.
+    Both episode transition tests close playback and check the remaining
+    download allocation while Core is still running.
 - `just bench-startup` measures time to first media for MKV and MP4 on a
   simulated swarm. See `startup_bench.rs` for peer speeds, round trip, piece
   size, bitrate and resume position. Compare runs before and after changing
@@ -61,7 +92,10 @@ lists recipes. `just dev` starts Cubo Core (`cargo run -p cubo-cli -- serve
   touching sessions, the remuxer, or rqbit)
 - `just soak-window` on Unix verifies every byte of a synthetic file larger
   than the streaming window, concurrent seeks and the saved piece map
-  after pause. See [playback measurements](playback-measurements.md)
+  after pause. A second test streams 18 small files in a single pack,
+  checking shared pieces, allocation and replay after a Core restart.
+  Allow 2 GiB free in `TMPDIR` for the pair.
+  See [playback measurements](playback-measurements.md)
   for the workloads and how to interpret startup and memory results.
 
 ## Debugging production playback

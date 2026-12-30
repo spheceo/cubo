@@ -40,20 +40,39 @@ the limit, watch history and saved titles. The panel refreshes after the
 request and reports an empty cache only when both the entry count and used
 bytes are zero. Lowering the limit takes effect on a maintenance pass.
 
-- For a file larger than 192 MiB, pieces wholly inside the area between
-  the first 16 MiB and last 8 MiB can use a shared 192 MiB temporary file
-  per torrent. Whole boundary pieces, smaller files and previously saved
-  data stay in the normal files. If fewer than eight pieces fit, use the
-  normal files. All session downloads still follow reader demand.
+- A streaming torrent larger than 192 MiB uses up to 192 MiB of temporary
+  slots plus a 192 MiB allowance for durable data. The whole pack shares
+  both limits, including episodes smaller than a window. Existing verified
+  data counts against the allowance and stays intact. No live file is
+  trimmed to make it fit. If fewer than eight pieces fit in the window,
+  use normal files. All session downloads still follow reader demand.
+- For a large file the first 16 MiB, last 8 MiB and whole pieces at file
+  boundaries normally stay on disk. Once the allowance runs out, use
+  temporary slots for new pieces there too. A piece shared by two episodes
+  occupies one slot and can never be saved as half a piece. This prevents
+  a long-running season pack from accumulating every episode's opening and
+  index while the pack is protected from eviction.
 - Reuse verified slots as readers advance. Never advertise or serve a slot
   under a previous piece number. Reads outside the window fetch missing
   pieces again. Only verified resident data can supply embedded captions.
+- During active playback, budget up to 160 MiB of the existing 192 MiB
+  window for future pieces relative to the viewer. Leave at least two
+  pieces of margin before rounding. Disable this extra demand when
+  pieces are too large for the window. The converter
+  can be well ahead of the viewer. Its position must not move that budget
+  forward a second time. Additional readers suspend this extra demand.
 - Exclude temporary pieces from every saved bitfield, including the last
-  flush at pause. On close, copy already verified pieces near the mapped
-  resume range (4 MiB before and 8 MiB after) to durable storage. Closing
-  never starts a transfer for this. Release scratch space on pause once
-  grace periods expire. On Unix the anonymous file disappears on process
-  exit too. Include its allocated blocks in usage while it is open.
+  flush at pause. On close, preserve up to 30 seconds of already verified
+  footage from the resume point, including converter pre-roll and room for
+  the next keyframe on grid remuxes. Allow 4 MiB before and 8 MiB after,
+  capping the whole range at 64 MiB before rounding to whole pieces.
+  Use only the remaining durable allowance. A full pack or a missing
+  piece can therefore need the network on reopen. Skip this copy in the
+  final three seconds, when the player would restart the title. No transfer
+  starts on close. Title warm-ups still request at most 24 MiB at resume.
+  Release scratch space on pause once grace periods expire. On Unix the
+  anonymous file disappears on process exit too. Include its allocated
+  blocks in usage while it is open.
 - On Unix keep six recently used idle torrent handles where possible.
   Detaching older ones uses the exclusive metadata lock, preserves saved
   data and releases in-memory indexes. Opening a title can recreate its

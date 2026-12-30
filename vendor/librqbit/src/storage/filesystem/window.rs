@@ -1,12 +1,12 @@
-//! A bounded scratch file for the middle of a large stream. Only *new*
-//! writes go here. Existing verified bytes, the opening, the index and
-//! pieces at file boundaries stay in the normal files. A slot becomes
+//! A bounded scratch file for a large stream or season pack. Only *new*
+//! writes go here. Existing verified bytes stay in the normal files.
+//! Openings, indexes and resume points share a durable allowance. A slot becomes
 //! recyclable only after verification. A read holds the slot until its
 //! positioned I/O has finished, so a concurrent seek cannot splice bytes
 //! from another piece into the response.
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     fs::File,
     ops::Range,
     path::Path,
@@ -26,6 +26,7 @@ const TAIL: u64 = 8 * MIB;
 
 pub(super) struct Window {
     lengths: Lengths,
+    budget: u64,
     offsets: Vec<u64>,
     interiors: Vec<Range<u64>>,
     file: File,
@@ -34,6 +35,11 @@ pub(super) struct Window {
 
 struct Slots {
     dirty: bool,
+    // At the first reservation all verified data is durable. Charge
+    // subsequent writes up front, including pieces still in flight.
+    durable_left: Option<u64>,
+    // Keep partial writes in the same backing file across retries.
+    durable_writes: HashSet<ValidPieceIndex>,
     free: Vec<u64>,
     occupied: HashMap<ValidPieceIndex, Slot>,
     // The normal file is sparse here. Never fall through to it on a read
@@ -54,7 +60,7 @@ impl Window {
         let piece_len = u64::from(lengths.default_piece_length());
         // Extremely large pieces cannot provide enough independent slots
         // for simultaneous reads and verification. Keep normal storage.
-        if budget / piece_len < 8 {
+        if budget / piece_len < 8 || lengths.total_length() <= budget {
             return Ok(None);
         }
         let interiors: Vec<_> = metadata
@@ -63,9 +69,6 @@ impl Window {
             .filter(|f| !f.attrs.padding && f.len > budget)
             .map(|f| f.offset_in_torrent + OPENING..f.offset_in_torrent + f.len - TAIL)
             .collect();
-        if interiors.is_empty() {
-            return Ok(None);
-        }
         let offsets = metadata
             .file_infos
             .iter()
@@ -75,11 +78,14 @@ impl Window {
         let file = tempfile::tempfile_in(root)?;
         Ok(Some(Self {
             lengths,
+            budget,
             offsets,
             interiors,
             file,
             slots: RwLock::new(Slots {
                 dirty: false,
+                durable_left: None,
+                durable_writes: HashSet::new(),
                 free: (0..budget / piece_len)
                     .rev()
                     .map(|n| n * piece_len)
@@ -96,19 +102,25 @@ impl Window {
         self.file.metadata().ok()
     }
 
-    pub fn reserve(&self, piece: ValidPieceIndex) -> bool {
+    pub fn reserve(&self, piece: ValidPieceIndex, have_bytes: u64) -> bool {
         let start = self.lengths.piece_offset(piece);
-        let end = start + u64::from(self.lengths.piece_length(piece));
+        let len = u64::from(self.lengths.piece_length(piece));
         let i = self.interiors.partition_point(|r| r.end <= start);
-        if !self
+        let interior = self
             .interiors
             .get(i)
-            .is_some_and(|r| r.start <= start && r.end >= end)
-        {
+            .is_some_and(|r| r.start <= start && r.end >= start + len);
+        let mut slots = self.slots.write();
+        if slots.occupied.contains_key(&piece) || slots.durable_writes.contains(&piece) {
             return true;
         }
-        let mut slots = self.slots.write();
-        if slots.occupied.contains_key(&piece) {
+        // Otherwise the opening and tail of *every* episode in a pack
+        // stay on disk until the entire torrent becomes idle. Once full,
+        // even a piece spanning files can use one ordinary scratch slot.
+        let left = slots.durable_left.get_or_insert_with(|| self.budget.saturating_sub(have_bytes));
+        if !interior && *left >= len {
+            *left -= len;
+            slots.durable_writes.insert(piece);
             return true;
         }
         let offset = if let Some(offset) = slots.free.pop() {
@@ -215,14 +227,16 @@ impl Window {
             let Some(index) = slots.ready.iter().position(|id| *id == piece) else {
                 return Ok(false);
             };
-            ensure!(
-                start >= base
-                    && self
-                        .offsets
-                        .get(file + 1)
-                        .is_none_or(|end| start + remaining <= *end),
-                "piece crosses a file boundary"
-            );
+            // A spilled boundary may span two files. It can only be
+            // copied back as a whole, so leave it in scratch.
+            if start < base || self.offsets.get(file + 1).is_some_and(|end| start + remaining > *end) {
+                return Ok(false);
+            }
+            let Some(left) = slots.durable_left.as_mut() else { return Ok(false) };
+            if *left < remaining {
+                return Ok(false);
+            }
+            *left -= remaining;
             slots.ready.remove(index);
             slots.occupied[&piece].offset
         };
@@ -278,11 +292,14 @@ mod tests {
     fn window() -> Window {
         Window {
             lengths: Lengths::new(8 * LEN, LEN as u32).unwrap(),
+            budget: 2 * LEN,
             offsets: vec![0],
             interiors: vec![LEN..7 * LEN],
             file: tempfile::tempfile().unwrap(),
             slots: RwLock::new(Slots {
                 dirty: false,
+                durable_left: None,
+                durable_writes: HashSet::new(),
                 free: vec![LEN, 0],
                 occupied: HashMap::new(),
                 missing: BitVec::repeat(false, 8),
@@ -294,7 +311,7 @@ mod tests {
 
     fn put(window: &Window, id: u32, byte: u8) -> ValidPieceIndex {
         let piece = window.lengths.validate_piece_index(id).unwrap();
-        assert!(window.reserve(piece));
+        assert!(window.reserve(piece, 0));
         window
             .access(
                 0,
@@ -324,7 +341,7 @@ mod tests {
         let first = put(&w, 1, 1);
         let second = put(&w, 2, 2);
         let third = w.lengths.validate_piece_index(3).unwrap();
-        assert!(!w.reserve(third));
+        assert!(!w.reserve(third, 0));
         assert!(is_piece_not_available(&get(&w, 1).unwrap_err()));
         assert!(w.complete(first));
         assert_eq!(get(&w, 1).unwrap(), Some(1));
@@ -345,6 +362,53 @@ mod tests {
         assert_eq!(w.metadata().unwrap().len(), 0);
         assert!(is_piece_not_available(&get(&w, 3).unwrap_err()));
         assert!(w.clear().unwrap().is_empty());
+    }
+
+    #[test]
+    fn pack_edges_and_resumes_share_the_remaining_durable_space() {
+        let w = window();
+        let first = w.lengths.validate_piece_index(0).unwrap();
+        // A verified piece pre-dates this handle. One more fits.
+        assert!(w.reserve(first, LEN));
+        assert!(w.reserve(first, LEN)); // retry
+        assert_eq!(get(&w, 0).unwrap(), None);
+        let last = put(&w, 7, 42);
+        assert!(w.complete(last));
+        assert_eq!(get(&w, 7).unwrap(), Some(42));
+        let middle = put(&w, 3, 5);
+        assert!(w.complete(middle));
+        let target = tempfile::tempfile().unwrap();
+        assert!(!w.persist(middle, 0, &target).unwrap());
+        assert_eq!(target.metadata().unwrap().len(), 0);
+        assert_eq!(w.clear().unwrap().len(), 2);
+        // Releasing temporary data must not reset the durable allowance.
+        assert!(w.reserve(first, 0));
+        assert_eq!(get(&w, 0).unwrap(), None);
+        put(&w, 7, 17);
+    }
+
+    #[test]
+    fn a_spilled_piece_spanning_two_episodes_stays_whole() {
+        let mut w = window();
+        w.offsets = vec![0, LEN / 2];
+        let first = w.lengths.validate_piece_index(0).unwrap();
+        assert!(w.reserve(first, 2 * LEN));
+        for file in 0..2 {
+            w.access(file, 0, LEN as usize / 2, false, |f, offset| {
+                f.pwrite_all(offset, &vec![file as u8 + 8; LEN as usize / 2])
+            }).unwrap().unwrap();
+        }
+        assert!(w.complete(first));
+        let target = tempfile::tempfile().unwrap();
+        for file in 0..2 {
+            let mut byte = [0];
+            w.access(file, 0, 1, true, |f, offset| f.pread_exact(offset, &mut byte))
+                .unwrap().unwrap();
+            assert_eq!(byte[0], file as u8 + 8);
+            assert!(!w.persist(first, file, &target).unwrap());
+        }
+        assert_eq!(w.clear().unwrap(), [first]);
+        assert!(is_piece_not_available(&get(&w, 0).unwrap_err()));
     }
 
     #[test]

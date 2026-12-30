@@ -103,6 +103,25 @@ test('a client with an older Core rejects a large offset from only seconds of di
   }
 });
 
+test('a heartbeat accepts available ranges with or without a backup hint', async () => {
+  const originalFetch = globalThis.fetch;
+  let backupAtSeconds: number | null | undefined;
+  globalThis.fetch = (async () => Response.json({
+    availableRanges: [[0, 5], null, [12, 15]], backupAtSeconds,
+  })) as typeof fetch;
+  try {
+    const ranges = [{ start: 0, end: 5 }, { start: 12, end: 15 }];
+    const send = () => heartbeatSession(connection, 'watching', 14, true);
+    assert.deepEqual(await send(), { ranges, backupAtSeconds: undefined });
+    backupAtSeconds = null;
+    assert.deepEqual(await send(), { ranges, backupAtSeconds: undefined });
+    backupAtSeconds = 15;
+    assert.deepEqual(await send(), { ranges, backupAtSeconds });
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
 test('a paused heartbeat signals expiry only for a lost or invalid session', async () => {
   const originalFetch = globalThis.fetch;
   const controller = new AbortController();
@@ -136,6 +155,8 @@ test('an episode warm-up retains its parent session and can retry after a reject
     return new Response(null, { status });
   }) as typeof fetch;
   try {
+    assert.equal(await prefetchSource(connection, request), false);
+    status = 204; // Core deferred the next episode while the current one catches up.
     assert.equal(await prefetchSource(connection, request), false);
     status = 202;
     assert.equal(await prefetchSource(connection, request), true);

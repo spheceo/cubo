@@ -2589,6 +2589,13 @@ async fn prefetch_source(
     if cache::disk_is_critical(system::volume_free_bytes(&download_dir)) {
         return StatusCode::NO_CONTENT.into_response();
     }
+    // A 204 leaves the player's next-episode timer free to retry. A 202
+    // would suppress the next request for ten minutes, even on timeout.
+    if request.next_for_session.as_deref().is_some_and(|id| {
+        state.sessions.get(id).is_none_or(|session| !session.can_warm_next())
+    }) {
+        return StatusCode::NO_CONTENT.into_response();
+    }
     state.sessions.prefetch(request);
     StatusCode::ACCEPTED.into_response()
 }
@@ -2655,7 +2662,7 @@ async fn session_heartbeat(
     }
     match state.sessions.get(&id) {
         Some(session) => {
-            session.heartbeat(body.position_seconds, body.playing);
+            let backup_at = state.sessions.heartbeat(&session, body.position_seconds, body.playing);
             // What is on disk, in movie time, for the player's download bar.
             let ranges: Vec<[f64; 2]> = state
                 .sessions
@@ -2663,7 +2670,7 @@ async fn session_heartbeat(
                 .into_iter()
                 .map(|(start, end)| [start, end])
                 .collect();
-            Json(serde_json::json!({ "availableRanges": ranges })).into_response()
+            Json(serde_json::json!({ "availableRanges": ranges, "backupAtSeconds": backup_at })).into_response()
         }
         None => bridge_error(StatusCode::NOT_FOUND, "playback session not found".into()),
     }

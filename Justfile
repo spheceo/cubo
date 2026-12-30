@@ -60,6 +60,11 @@ test-cache-ui:
     bun --filter '@cubo/web' build
     node scripts/test-cache-ui.mjs
 
+# Exercise the built player against a real isolated Core and paced local peers.
+test-playback-ui profile="all":
+    bun --filter '@cubo/web' build
+    node scripts/test-playback-ui.mjs {{quote(profile)}}
+
 # Playback soak: real Core + local swarm + virtual player, several episodes
 # back to back with seeks. Tune with CUBO_SOAK_SPEED,
 # CUBO_SOAK_EPISODE_SECONDS, and CUBO_SOAK_BANDWIDTH (see soak_tests.rs).

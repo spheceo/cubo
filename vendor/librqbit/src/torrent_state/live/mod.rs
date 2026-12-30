@@ -1445,7 +1445,10 @@ impl PeerHandler {
             return Ok(());
         }
 
-        let backoff = pe.value_mut().stats.backoff.next();
+        let isolated_stream = self.state.files.streaming_only()
+            && self.state.peers.stats.live.load(Ordering::Relaxed) == 0
+            && !self.state.streams.is_empty();
+        let backoff = pe.value_mut().stats.next_retry(isolated_stream);
 
         // Prevent deadlocks.
         drop(pe);
@@ -1612,7 +1615,7 @@ impl PeerHandler {
                         if !self
                             .state
                             .files
-                            .try_reserve_piece(piece)
+                            .try_reserve_piece(piece, pieces.chunks().get_hns().have_bytes)
                             .map_err(crate::Error::Anyhow)?
                         {
                             pieces.take_inflight(piece);

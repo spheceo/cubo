@@ -843,7 +843,14 @@ impl PieceTracker {
         file_infos: &FileInfos,
         new_only_files: &HashSet<usize>,
     ) -> anyhow::Result<crate::chunk_tracker::HaveNeededSelected> {
-        self.chunks.update_only_files(file_infos, new_only_files)
+        let totals = self.chunks.update_only_files(file_infos, new_only_files)?;
+        // A next-episode warm-up can release its selection just before
+        // Play takes it over. The same reserved blocks and verifications
+        // still own those pieces while file selection changes.
+        for piece in self.inflight.keys().chain(&self.checking) {
+            self.chunks.reserve_needed_piece(*piece);
+        }
+        Ok(totals)
     }
 
     /// Update per-file have bytes when a piece completes. Returns remaining bytes for the file.
@@ -926,6 +933,46 @@ mod tests {
         let chunks = make_test_chunk_tracker(10);
         let tracker = PieceTracker::new(chunks);
         assert_eq!(tracker.inflight_count(), 0);
+    }
+
+    #[test]
+    fn reselecting_a_prefetched_episode_preserves_an_unfinished_piece() {
+        let mut files = make_test_file_infos(1);
+        files[0].len = 32_768;
+        let lengths = Lengths::new(32_768, 32_768).unwrap();
+        let have = BF::from_boxed_slice(vec![0u8].into_boxed_slice());
+        let mut selected = have.clone();
+        selected.set(0, true);
+        let chunks = ChunkTracker::new(have.into_dyn(), selected, lengths, &files).unwrap();
+        let mut tracker = PieceTracker::new(chunks);
+        let piece = lengths.validate_piece_index(0).unwrap();
+        let data = [1; 16_384];
+        let now = Instant::now();
+        tracker.reserve_piece(piece, peer(1));
+        assert_eq!(tracker.next_block(piece, peer(1), now), Some(0));
+        assert!(matches!(
+            tracker.mark_chunk_downloaded(&Piece::from_data(0, 0, &data)),
+            Some(ChunkMarkingResult::NotCompleted)
+        ));
+        tracker.block_received(piece, 0, peer(1), now);
+        // The warm-up ends and the player opens the same episode.
+        tracker.update_only_files(&files, &HashSet::new()).unwrap();
+        tracker.update_only_files(&files, &HashSet::from([0])).unwrap();
+        assert_eq!(tracker.next_block(piece, peer(1), now), Some(1));
+        assert!(matches!(
+            tracker.mark_chunk_downloaded(&Piece::from_data(0, 16_384, &data)),
+            Some(ChunkMarkingResult::Completed)
+        ));
+        tracker.block_received(piece, 1, peer(1), now);
+        let priority = make_default_file_priorities(&files);
+        assert!(tracker.chunks().iter_queued_pieces(&priority, &files).next().is_none());
+        tracker.complete_inflight(piece, peer(1)).unwrap();
+        tracker.update_only_files(&files, &HashSet::new()).unwrap();
+        tracker.update_only_files(&files, &HashSet::from([0])).unwrap();
+        assert!(tracker.chunks().iter_queued_pieces(&priority, &files).next().is_none());
+        assert!(!tracker.chunks().is_piece_have(piece));
+        tracker.mark_piece_hash_ok(piece);
+        assert!(tracker.chunks().is_piece_have(piece));
     }
 
     #[test]

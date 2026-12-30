@@ -300,9 +300,9 @@ export function VideoPlayer({
   const lastProgressReport = useRef(0);
   const lastProgressWallTime = useRef(0);
   const sessionReported = useRef(false);
-  /** Set by the first `playing` of the current source; stalls before it are
-   *  startup, not interruptions. */
-  const playedSinceSource = useRef(false);
+  /** A seek can update currentTime long before the picture starts moving.
+   *  Only measure stalls after playback has actually resumed. */
+  const playedSinceSeek = useRef(false);
   const stallRef = useRef<{ startedAt: number; position: number; buffer: BufferDiagnostics } | null>(null);
   /** The session hls.js buffer sizing; null for direct play. */
   const bufferSizingRef = useRef<(() => BufferSizing) | null>(null);
@@ -680,6 +680,8 @@ export function VideoPlayer({
   }, []);
 
   const holdSeek = useCallback((absoluteSeconds: number) => {
+    playedSinceSeek.current = false;
+    stallRef.current = null;
     pendingSeekRef.current = absoluteSeconds;
     pendingSeekKickedRef.current = false;
     setPendingSeek(absoluteSeconds);
@@ -724,7 +726,7 @@ export function VideoPlayer({
     pendingSeekRef.current = null;
     pendingSeekKickedRef.current = false;
     setPendingSeek(null);
-    playedSinceSource.current = false;
+    playedSinceSeek.current = false;
     stallRef.current = null;
   }, [src, hls, durationHint, markUserPaused]);
 
@@ -738,7 +740,7 @@ export function VideoPlayer({
     }
     const video = videoRef.current;
     if (waiting) {
-      if (video && !stallRef.current && playedSinceSource.current) {
+      if (video && !stallRef.current && playedSinceSeek.current) {
         stallRef.current = {
           startedAt: performance.now(),
           position: video.currentTime,
@@ -1523,11 +1525,17 @@ export function VideoPlayer({
           setAtEnd(true);
           if (!creditsMarkedRef.current) onCreditsReachedRef.current?.();
         }}
-        onWaiting={() => {
-          if (!userPaused.current) setWaiting(true);
+        onWaiting={(event) => {
+          if (userPaused.current) return;
+          // A source handoff must resume where the picture stopped, even
+          // when the regular one-second progress tick hasn't run yet.
+          if (playedSinceSeek.current && !event.currentTarget.seeking && pendingSeekRef.current == null) {
+            reportPlayback(false);
+          }
+          setWaiting(true);
         }}
         onPlaying={(event) => {
-          playedSinceSource.current = true;
+          playedSinceSeek.current = true;
           syncBuffered(event.currentTarget);
           applyPendingSeek(event.currentTarget);
           setWaiting(false);
@@ -1545,7 +1553,10 @@ export function VideoPlayer({
         onTimeUpdate={(event) => {
           const video = event.currentTarget;
           syncBuffered(video);
-          if (isAdvancingPlayback(lastObservedTime.current, video)) setWaiting(false);
+          if (isAdvancingPlayback(lastObservedTime.current, video)) {
+            playedSinceSeek.current = true;
+            setWaiting(false);
+          }
           lastObservedTime.current = video.currentTime;
           applyPendingSeek(video);
           if (pendingSeekRef.current == null) {

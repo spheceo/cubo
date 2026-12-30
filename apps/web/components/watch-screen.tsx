@@ -46,6 +46,7 @@ import {
   heartbeatSession,
   InsufficientStorageError,
   buildMagnet,
+  prefetchSource,
   SessionGoneError,
   sessionCloseBeaconUrl,
   sessionMediaUrl,
@@ -78,7 +79,7 @@ import { armWatchSession, releaseWatchKeepalive } from '@/lib/background-playbac
 import { historyForEpisode, playbackKey } from '@/lib/library';
 import { resolveNextEpisode } from '@/lib/next-episode';
 import { loadPlayhead, playheadDeviceId, pickPlayhead, playableResume, playheadOf, RESUME_END_EPSILON, resumeForSource, resumeSeconds, savePlayhead } from '@/lib/playhead';
-import { isAutomaticSource, qualityRank, streamKey, type AudioTarget } from '@/lib/stream-select';
+import { isAutomaticSource, playbackBackups, qualityRank, streamKey, type AudioTarget } from '@/lib/stream-select';
 import {
   audioTargetFor,
   DUB_LANGUAGE,
@@ -95,7 +96,7 @@ import { ProgressWriter } from '@/lib/progress-writer';
 import { needsReencode, rememberReencode } from '@/lib/decode-fallback';
 import { detectRecapPreview, endWindow, recapWindow, withDialogueCredits, withRecapPreview } from '@/lib/recap-preview';
 import { forgetSource, loadShowSource, loadSource, rememberShowSource, rememberSource } from '@/lib/source-affinity';
-import { recentStalls, stalledTooLong, stuckAtPlayhead, stalledWithin, type Stall } from '@/lib/starvation';
+import { createStartupGate, recentStalls, starvationReason, stalledWithin, type Stall } from '@/lib/starvation';
 import { isNonSpeechCue, loadSubtitleCues, pickReleaseTrack, rankSubtitleTracks, rescaleSubtitleCues, type SubtitleCue } from '@/lib/subtitles';
 import { useDrawerDialog } from '@/lib/use-drawer-dialog';
 import { prefetchTitle, rankForPlayback } from '@/lib/source-prefetch';
@@ -170,12 +171,14 @@ function playerBufferLog(buffer: BufferDiagnostics): Record<string, number | und
 
 function sessionStage(status: PlaybackSessionStatus): number {
   if (status.phase === 'resolving') return STAGE.opening;
-  if (status.phase === 'probing') {
+  if (status.phase === 'probing' || (status.phase === 'ready' && status.remux?.readyAheadSeconds === 0)) {
     const bytes = status.torrent?.progressBytes ?? 0;
     const ratio = Math.min(1, bytes / BUFFER_TARGET_BYTES);
     return STAGE.buffering + (STAGE.bufferingFull - STAGE.buffering) * ratio;
   }
-  return STAGE.ready;
+  // A candidate can still be waiting for enough media or a better
+  // quality source. Only attachSession completes the loading indicator.
+  return STAGE.bufferingFull;
 }
 
 type ExternalSubtitle = PlayerSubtitle & { src: string };
@@ -472,8 +475,9 @@ export function WatchScreen({
   const lastPositionRef = useRef(0);
   const activeSourceRef = useRef<Stream | null>(null);
   const activeAutoRef = useRef(false);
+  const warmedBackupRef = useRef<string | null>(null);
   const bufferingSinceRef = useRef<number | null>(null);
-  /** Recent loading-overlay spells on this source, for `checkStarved`. */
+  /** Only completed playback stalls. The current wait is tracked separately. */
   const stallsRef = useRef<Stall[]>([]);
   /** Core's view of the session as the latest buffering began; a stall
    *  report describes the stall, not the moment after it cleared. */
@@ -801,11 +805,23 @@ export function WatchScreen({
             closeSession(connection, created.id);
             return;
           }
+          const startupGate = createStartupGate();
           const ready = await waitForSession(connection, created.id, {
             signal: racer.abort.signal,
+            acceptReady: (status) => {
+              // A remembered source often has a cached probe but no bytes
+              // at the resume point. Keep the race alive during that gap.
+              if (!auto) return true;
+              const competing = racers.size > 1 || !!qualityHeld || (queue.length > 0 && launched < maxAttempts);
+              const decision = startupGate(status, performance.now(), competing, moreDone);
+              if (decision === 'skip') throw new Error('No playable segment arrived at the requested position.');
+              return decision === 'play';
+            },
             onStatus: (sessionStatus) => {
               racer.status = sessionStatus;
-              if (!stale()) setStage(Math.max(targetRef.current, sessionStage(sessionStatus)));
+              if (!stale() && sessionStatus.phase !== 'failed' && sessionStatus.phase !== 'closed') {
+                setStage(Math.max(targetRef.current, sessionStage(sessionStatus)));
+              }
             },
           });
           if (racer.done || settled || stale()) return;
@@ -873,9 +889,8 @@ export function WatchScreen({
         }
       };
 
-      // Backups join while nobody is visibly downloading. A racer already
-      // pulling the file header at a healthy rate is left alone: splitting
-      // its bandwidth would slow the likely winner.
+      // Leave a healthy header or first segment transfer alone. A stale
+      // rate from a previous read must not hold backups indefinitely.
       const timer = window.setInterval(() => {
         releaseQualityHold();
         // A playable source is already in hand; no new backups.
@@ -883,7 +898,8 @@ export function WatchScreen({
         if (performance.now() - lastLaunch < RACE_STAGGER_MS) return;
         const healthy = [...racers].some(
           (racer) =>
-            racer.status?.phase === 'probing'
+            (racer.status?.phase === 'probing'
+              || (racer.status?.phase === 'ready' && (racer.status.remux?.starvedSeconds ?? 0) < 5))
             && (racer.status.torrent?.downloadMbps ?? 0) >= RACE_HEALTHY_MBPS,
         );
         if (!healthy) launch();
@@ -1190,15 +1206,18 @@ export function WatchScreen({
       const current = () => !controller.signal.aborted && sessionRef.current === session;
       const playing = !userPausedRef.current;
       void heartbeatSession(session.connection, session.id, lastPositionRef.current, playing, controller.signal)
-        .then((ranges) => {
-          if (current()) setDownloadedRanges(ranges);
+        .then((result) => {
+          if (!current()) return;
+          setDownloadedRanges(result?.ranges ?? null);
+          if (playing) void checkStarvedRef.current(session, result?.backupAtSeconds);
         })
         .catch((error) => {
           if (current() && error instanceof SessionGoneError) {
             void recoverSessionRef.current(session, undefined, true);
+          } else if (current() && playing) {
+            void checkStarvedRef.current(session);
           }
         });
-      if (playing) void checkStarvedRef.current(session);
     };
     const onReturn = () => {
       if (!document.hidden) beat();
@@ -1252,6 +1271,13 @@ export function WatchScreen({
 
   const reportStall = useCallback(
     (stall: { positionSeconds: number; durationMs: number; buffer: BufferDiagnostics }) => {
+      // The player excludes startup, intentional seeks and pauses. A slow
+      // first frame must never count against a later, healthy stream.
+      const now = performance.now();
+      stallsRef.current = [
+        ...recentStalls(stallsRef.current, now),
+        { start: now - stall.durationMs, end: now },
+      ];
       const connection = playbackConnection.current;
       if (!connection) return;
       const base = {
@@ -1692,6 +1718,8 @@ export function WatchScreen({
   );
 
   const recordSeekIntent = useCallback((targetSeconds: number) => {
+    stallsRef.current = [];
+    if (bufferingSinceRef.current != null) bufferingSinceRef.current = performance.now();
     // Record intentional rewinds before the asynchronous seek starts.
     const from = lastPositionRef.current;
     if (from - targetSeconds > BACKWARD_JUMP_LOG_SECONDS && playbackConnection.current) {
@@ -1811,17 +1839,18 @@ export function WatchScreen({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [goBack]);
 
-  // A source died mid-play: quietly move down the ranked list and resume
-  // where the viewer was instead of dead-ending on an error.
+  function backups(list = sources) {
+    return playbackBackups(list, activeSourceRef.current?.infoHash, failedSourcesRef.current, audioTargetRef.current);
+  }
+
+  // A source died mid-play. Start a fresh race at the last position.
   function failOver() {
-    const failedIndex = sources.findIndex(
-      (stream) => streamKey(stream) === activeKey,
-    );
-    const failed = failedIndex >= 0 ? sources[failedIndex] : null;
+    const failed = activeSourceRef.current;
     if (failed) {
       failedSourcesRef.current.add(failed.infoHash);
       forgetSource(itemKey, failed.infoHash);
     }
+    const remaining = backups();
     if (playbackConnection.current) {
       shipClientLog(
         playbackConnection.current,
@@ -1830,22 +1859,21 @@ export function WatchScreen({
         {
           failed_name: failed?.name,
           failed_title: failed?.title,
-          next_index: failedIndex + 1,
+          next_index: remaining.length ? sources.indexOf(remaining[0]) : undefined,
           total: sources.length,
           resume_at: lastPositionRef.current || undefined,
         },
       );
     }
-    const nextIndex = failedIndex >= 0 ? failedIndex + 1 : 0;
-    if (nextIndex < sources.length) {
-      void start(sources, nextIndex, true, lastPositionRef.current);
+    if (remaining.length > 0) {
+      void start(remaining, 0, true, lastPositionRef.current);
     } else {
       // A remembered source can fail before its alternatives have
       // arrived. Wait for that existing lookup before giving up.
       const attempt = attemptRef.current;
       void (sourceRefreshRef.current ?? Promise.resolve(sources)).then((available) => {
         if (attemptRef.current !== attempt || startAbortRef.current?.signal.aborted) return;
-        const alternatives = available.filter((stream) => !failedSourcesRef.current.has(stream.infoHash));
+        const alternatives = backups(available);
         if (alternatives.length > 0) {
           setSources(alternatives);
           void start(alternatives, 0, true, lastPositionRef.current);
@@ -1860,53 +1888,65 @@ export function WatchScreen({
   // A remembered or top-ranked source can be alive but useless: one peer
   // trickling far below the video's bitrate leaves the viewer on a spinner
   // indefinitely, at startup or mid-play, or stopping every few seconds.
-  // Too much overlay (`stalledTooLong`) on a source downloading slower than
-  // the video plays moves on to the next ranked source at the same
-  // position. Measured throughput (never seeder counts) decides, and only
-  // while an untried source remains.
+  // An advancing playhead can prepare one alternative. Only switch during
+  // a confirmed wait with no playable lead and an eligible alternative.
   //
   // While the viewer waits it also asks whether Core has given up on the
   // source: Core fails a session after two minutes without data, but
   // hls.js keeps retrying its segment and never tells the page (The
   // Outsider S01E02, 2026-10-22: eight minutes on a dead session). A
   // failed session recovers like a player error.
-  async function checkStarved(session: { connection: LocalEngineConnection; id: string }) {
+  async function checkStarved(session: { connection: LocalEngineConnection; id: string }, backupAt?: number) {
+    if (userPausedRef.current || cacheClearingRef.current) return;
     const since = bufferingSinceRef.current;
-    const stalls = stallsRef.current;
-    const tooLong = stalledTooLong(stalls, performance.now());
-    if (since == null && !tooLong) return;
+    if (since == null) {
+      // Only prepare a fallback. The current release keeps playing, even
+      // if this request completes before its swarm starts sending again.
+      if (!backupAt || !activeAutoRef.current || warmedBackupRef.current === session.id) return;
+      const [backup] = backups();
+      if (!backup) return;
+      warmedBackupRef.current = session.id;
+      void prefetchSource(session.connection, {
+        magnet: buildMagnet(backup),
+        mediaKey: itemKey,
+        title,
+        fileIndex: backup.fileIdx,
+        resumeSeconds: Math.max(0, backupAt - 1),
+        hevc: supportsHevcRemux(),
+      });
+      return;
+    }
+    const history = stallsRef.current;
     const sessionStatus = await getSession(session.connection, session.id).catch(() => null);
-    if (sessionRef.current?.id !== session.id) return;
+    if (sessionRef.current !== session || userPausedRef.current || bufferingSinceRef.current !== since
+      || history !== stallsRef.current || cacheClearingRef.current) return;
     if (sessionStatus?.phase === 'failed') {
       void recoverSession(session);
       return;
     }
-    if (!tooLong || !activeAutoRef.current) return;
-    const alternative = sources.some(
-      (stream) => streamKey(stream) !== activeKey && !failedSourcesRef.current.has(stream.infoHash),
-    );
-    if (!alternative) return;
+    if (!activeAutoRef.current || !backups().length) return;
     const torrent = sessionStatus?.torrent;
     if (!torrent || torrent.finished) return;
     const duration = sessionStatus?.durationSeconds || lastDurationRef.current;
-    const fileBytes = activeSourceRef.current?.sizeBytes || torrent.totalBytes;
+    const fileBytes = sessionStatus.fileBytes || activeSourceRef.current?.sizeBytes || torrent.totalBytes;
     if (!duration || !fileBytes) return;
     // downloadMbps is rqbit's MiB/s.
     const neededMbps = fileBytes / duration / (1024 * 1024);
-    const stuck = stuckAtPlayhead(stalls, performance.now(), sessionStatus?.remux?.readyAheadSeconds);
-    if (torrent.downloadMbps >= neededMbps && !stuck) return;
-    if (bufferingSinceRef.current !== since || stallsRef.current !== stalls) return;
+    const now = performance.now();
+    const stalls = [...history, { start: since, end: null }];
+    const reason = starvationReason(stalls, now, torrent.downloadMbps, neededMbps, sessionStatus.remux);
+    if (!reason) return;
     bufferingSinceRef.current = null;
     stallsRef.current = [];
-    const now = performance.now();
     shipClientLog(session.connection, 'warn', 'source_starved', {
       download_mbps: torrent.downloadMbps,
       needed_mbps: neededMbps,
       peers: torrent.peers,
-      waited_ms: since == null ? undefined : Math.round(now - since),
+      waited_ms: Math.round(now - since),
       stalled_ms: Math.round(stalledWithin(stalls, now)),
+      core_ready_ahead_seconds: sessionStatus.remux?.readyAheadSeconds,
       position: Math.round(lastPositionRef.current) || undefined,
-      stuck: stuck || undefined,
+      stuck: reason === 'stuck' || undefined,
     });
     failOver();
   }
@@ -2165,14 +2205,17 @@ export function WatchScreen({
               bufferingStatusRef.current = session
                 ? getSession(session.connection, session.id).catch(() => null)
                 : null;
+              if (session && warmedBackupRef.current === session.id) {
+                // Recheck at the current playhead once a real wait is
+                // visible instead of adding up to a heartbeat of latency.
+                const at = performance.now();
+                bufferingSinceRef.current = at;
+                window.setTimeout(() => {
+                  if (sessionRef.current === session && bufferingSinceRef.current === at) beatRef.current();
+                }, 1_100);
+              }
             }
-            const now = performance.now();
-            if (buffering && bufferingSinceRef.current == null) {
-              stallsRef.current = [...recentStalls(stallsRef.current, now), { start: now, end: null }];
-            } else if (!buffering && bufferingSinceRef.current != null) {
-              stallsRef.current = stallsRef.current.map((stall) => (stall.end == null ? { ...stall, end: now } : stall));
-            }
-            bufferingSinceRef.current = buffering ? bufferingSinceRef.current ?? now : null;
+            bufferingSinceRef.current = buffering ? bufferingSinceRef.current ?? performance.now() : null;
             if (!buffering) warmNextEpisode();
           }}
           />

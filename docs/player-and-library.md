@@ -7,6 +7,10 @@
   as an accidental rewind. `ProgressWriter` permits one in-flight POST and
   coalesces queued snapshots to the newest, preserving accumulated watch
   time.
+- When active playback starts waiting, capture the stopped position
+  immediately so a source handoff resumes there. Keep the intended target
+  during a seek. A change in `currentTime` alone can occur before the first
+  frame at that target. Resume stall accounting once playback restarts.
 - Progress sends `progressUpdatedAt` and `progressDeviceId`; Core rejects
   older observations from the same browser. `lastWatchedAt` remains server
   receipt time for library recency. Do not compare observation clocks

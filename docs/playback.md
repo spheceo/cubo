@@ -31,7 +31,7 @@ without a strong reason and maintainer approval.
    share probes. Do not re-resolve known magnets from the swarm or serialize
    probe work behind buffer waits.
 6. **Resume and fallback.** Intentional seeks persist before async work.
-   `raceSessions` chooses the first ready source subject to the quality
+   `raceSessions` chooses the first playable source subject to the quality
    and audio rules below, then closes the rest. If the active source
    fails, continue at the last position. Recover healthy sessions on
    the same source.
@@ -51,14 +51,37 @@ re-encodes it; the player decodes on the viewing Mac.
   library and update check only when the connection changes.
 - On a fresh automatic selection, `raceSessions` starts two candidates
   together. A remembered release can start alone while discovery runs.
-  Backups join at two-second intervals when nothing is downloading well.
-  Close the losers as soon as the quality and audio rules allow a winner.
+  Backups join at two-second intervals when no header or initial segment
+  is downloading well. Close the losers once quality and audio allow it.
+- A ready HLS playlist can come from a cached probe while the bytes at
+  the resume point are missing. When alternatives are available, keep
+  racing until Core reports media ready ahead at that position. Free a
+  slot after 20 seconds without media at zero throughput, or normally
+  after 40 seconds with traffic. A slow opening may straddle two pieces.
+  Allow up to 60 seconds in that case only if verified bytes have grown
+  since the probe. A lone candidate can usually attach directly.
+  Direct play, manual selection and older Cores without a lead measurement
+  can attach immediately.
+- A single large piece can leave very little playable video after a
+  resume. For automatic HLS, estimate the time to verify the next piece
+  from `pieceBytes` and the live rate. When that is 8–40 seconds and the
+  first media took at least four seconds, allow up to 30 seconds extra
+  before starting. Use the observed time per newly verified piece as
+  a lower bound when the reported speed briefly spikes. Release as soon
+  as the ready lead and elapsed time cover one piece plus three seconds.
+  If the estimate rose past 40 seconds during that transfer, allow
+  another half-piece interval within the same 30-second cap. Remember
+  the previous transfer when the rate drops just before verification.
+  A completed or idle converter and a cached start need no extra buffering.
+  A slow probe with no usable speed estimate gets up to 20 seconds to
+  establish a rate while there is still no playable media.
+  This uses the existing storage window.
 - Check a live session on return to a visible tab or a restored page.
   Collapse simultaneous player errors and heartbeat failures into one
   recovery at the last position. A paused viewer must press Play before a
   lost session is restarted. Refresh the connection if Core restarted.
 - A ready source in a worse quality tier (`qualityRank`) than a racer
-  still running is held, not played: up to 8 s, or 20 s while the
+  still running is held for up to 5 s, or 15 s while the
   better one is visibly downloading. No backups launch meanwhile. It
   plays when the better racers fail or the wait runs out; a better one
   that becomes ready plays instead. Without this, a small 480p file wins
@@ -70,17 +93,30 @@ re-encodes it; the player decodes on the viewing Mac.
   magnet metadata from peers *before* checking what it manages, so passing
   a magnet for a known torrent can hang on a fully downloaded file.
 - `POST /v1/prefetch` on the title page warms metadata, probe and an
-  8 MiB opening, or a range at the resume keyframe (up to 24 MiB). Use
+  8 MiB opening, or a range at the resume keyframe (up to 24 MiB).
+  For grid-based HLS, start at the keyframe before the grid cell and
+  cover its end where possible. A later keyframe inside the same cell
+  can leave the converter waiting for pre-roll. Use
   the same `resumeSeconds` calculation as Play (`lib/playhead.ts`). Stop
   warming if Play takes over. Keep peers available for 20 seconds.
 - In the final three minutes before the credits, preview transition or
   episode end, a playing, unbuffered viewer can warm the next episode.
-  `nextForSession` names the current session. A separate torrent and a
-  second file in a playing pack both get up to the first three minutes,
+  `nextForSession` names the current session. If the current source is
+  delivering less than twice its playback rate or the converter is
+  blocked or nearly empty, Core returns 204. Two readers can split the
+  same bandwidth. This leaves the player free to try again in ten seconds.
+  Accept a healthy idle converter or an already converted ending. A 202
+  acknowledges an accepted request and suppresses repeats.
+  A separate torrent and a second file in a playing pack both get up to
+  the first three minutes,
   capped at 96 MiB, or 8 MiB for short or unknown durations. This covers
   recap seeks where possible. The current session protects the next torrent
   for up to five minutes and leaves at least 15 seconds for the handoff
   when closed. Drop the extra file selection in a playing pack when done.
+  While selecting that file again, keep any partially received pieces and
+  their outstanding requests in sync. Requeueing them as broken erases the
+  completion bits for blocks the scheduler already received. Playback can
+  then stop at the end of the prefetched opening despite a connected peer.
 - Cold magnet resolution asks the swarm and a
   verified HTTPS `.torrent` metadata cache (`itorrents.org`, SHA-1 infohash
   verified) at the same time, never one after the other, keeping any peers
@@ -122,35 +158,55 @@ re-encodes it; the player decodes on the viewing Mac.
 - Each peer gets as many requests as its own measured speed needs, not a
   fixed 2 MiB: a long queue at a slow peer is what a seek or a late block
   then waits behind.
-- Cubo's session storage asks for approximately 16 MiB per open reader,
-  including the urgent portion. Round to piece boundaries and stop at
-  the file end. When readers stop, peers can stay connected without
-  fetching the rest of the file. See [storage.md](storage.md) for how
-  the verified pieces are retained and reclaimed.
+- Each reader normally requests about 16 MiB including urgent pieces.
+  Once media has been served and playing heartbeats advance, a single
+  reader in a large indexed file can use spare slots for up to 270 s or
+  160 MiB from the playhead, whichever comes first. Keep normal demand
+  if the reader is already farther ahead. Round to piece boundaries and
+  respect file and HTTP range ends. Pauses, jumps, competing readers
+  and previews receive no extended demand. Keep the urgent window
+  unchanged. See [storage.md](storage.md) for retention and reclamation.
+- If a streaming torrent has a reader and loses its last live peer,
+  use the initial jittered retry delay for peers that contributed to a
+  verified piece within the last 270 seconds. Failed attempts never
+  extend this interval. Other peers retain normal exponential backoff.
+  Incoming peers are never redialed.
 - A piece several peers contributed to that fails its hash blames none of
   them at once: each then downloads pieces alone until one checks out, and
   the bad one is found that way.
 - Core listens for incoming peers (TCP + uTP on 48765, falling back to a
   free port) with UPnP. Without a listener, seeders behind NAT never reach
   Core and the same swarm streams far slower than in other clients.
-- A source alive but too slow is a failure: when the loading overlay has
-  been up for 20 s in one go, or 30 s in total over the last 90 s (a
-  trickling source stops at every segment and never holds it 20 s), and
-  the torrent downloads below the file's own byte rate (size / duration),
-  an automatic session fails over to the next ranked source at the same
-  position (`checkStarved` in `watch-screen.tsx`, `lib/starvation.ts`). Only
-  measured throughput decides, never seeders, and only while an untried
-  source remains; a manually picked source is never switched. The one
-  exception to throughput: a single stall of 40 s with Core under a
-  second ready ahead fails over anyway (`stuckAtPlayhead`). A swarm can
-  download elsewhere in the file while the playhead's pieces never come;
-  that used to wait out Core's 55 s segment timeout first.
-- Core fails a session after two minutes without data (`stalled`), but
-  hls.js keeps retrying the segment against the dead session and never
-  tells the page. So while the overlay is up, every heartbeat also reads
-  the session, and a `failed` phase recovers as a player error would:
-  the source is forgotten and the next one plays from the same position,
-  whether or not it was picked by hand.
+- While a viewer is advancing, Core can suggest `backupAtSeconds` on a
+  heartbeat. Require at least 20 seconds without converter output, zero
+  download rate, 1–20 seconds of contiguous playable media left and more
+  video beyond that. An automatic player can warm one eligible alternative
+  per session near that boundary. Keep playing the current source. Warming
+  and failover use the same order. Check later candidates first, then
+  earlier racers that were cancelled before the winner was chosen.
+- `checkStarved` in `watch-screen.tsx` and `lib/starvation.ts` switch only
+  **during an active wait**, with an eligible untried alternative. Never
+  leave a manual selection for throughput alone. An idle download is
+  normal while conversion is paused ahead or Core holds at least a second
+  of playable media. Check the session, pause state and wait again after
+  the asynchronous status request.
+  - Compare MiB/s with the selected file's size divided by duration.
+    For a slow source allow a continuous 20 s wait, or 30 s of stalls in
+    90 s including at least 3 s in the current wait. Only completed
+    mid-playback stalls count toward history. Clear it on seeks and source
+    changes. After 40 s without playable media allow failover even if
+    other pieces are downloading.
+  - When the converter has already spent 20 s blocked, the rate is zero
+    and Core confirms less than a second playable, verify a full second
+    of actual buffering before switching. Never count idle time alone.
+- Core fails a session (`stalled`) after two minutes without converter
+  output and less than a second ready. Once media has been served, also
+  require two minutes without playhead progress while trying to play.
+  Consuming buffered video can take longer than the converter timeout.
+  Pausing preserves the session and resuming resets that clock. Since
+  hls.js may retry a dead session silently, each heartbeat during a wait
+  also checks its phase. A `failed` session recovers like a player error
+  at the same position, even for a manual selection.
 - UPnP discovery failing with `No route to host (os error 65)` every
   minute usually means macOS is blocking multicast — Local Network
   access off for Cubo (System Settings → Privacy & Security → Local

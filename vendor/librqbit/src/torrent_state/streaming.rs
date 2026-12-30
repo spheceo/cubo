@@ -35,6 +35,9 @@ struct StreamState {
     file_len: u64,
     file_abs_offset: u64,
     position: u64,
+    /// File-relative bounds supplied by the playing session. These only
+    /// extend background piece selection. Never move the urgent window.
+    reserve: std::ops::Range<u64>,
     waker: Option<Waker>,
 }
 
@@ -65,9 +68,13 @@ impl StreamState {
         range
     }
 
-    fn queue<'a>(&self, lengths: &'a Lengths) -> impl Iterator<Item = ValidPieceIndex> + use<'a> {
+    fn queue<'a>(&self, lengths: &'a Lengths, exclusive: bool) -> impl Iterator<Item = ValidPieceIndex> + use<'a> {
         let start = self.file_abs_offset + self.position;
-        let end = (start + PER_STREAM_BUF_DEFAULT).min(self.file_abs_offset + self.file_len);
+        let mut end = self.position.saturating_add(PER_STREAM_BUF_DEFAULT);
+        if exclusive && self.reserve.contains(&self.position) {
+            end = end.max(self.reserve.end);
+        }
+        let end = self.file_abs_offset + end.min(self.file_len);
         let dpl = lengths.default_piece_length();
         let start_id = (start / dpl as u64).try_into().unwrap();
         let end_id = if self.position >= self.file_len {
@@ -97,7 +104,8 @@ impl TorrentStreams {
         }
     }
 
-    // Interleave 1st, 2nd etc pieces from each active stream in turn until they get 1/10th of the file .
+    // Interleave each active stream's bounded queue. A second reader
+    // immediately suspends reserve demand, even between heartbeats.
     pub(crate) fn iter_next_pieces<'a>(
         &'a self,
         lengths: &'a Lengths,
@@ -120,7 +128,8 @@ impl TorrentStreams {
             }
         }
 
-        let mut all: Vec<_> = self.streams.iter().map(|s| s.queue(lengths)).collect();
+        let exclusive = self.streams.len() == 1;
+        let mut all: Vec<_> = self.streams.iter().map(|s| s.queue(lengths, exclusive)).collect();
 
         // Shuffle to decrease determinism and make queueing fairer.
         use rand::seq::SliceRandom;
@@ -174,6 +183,32 @@ impl TorrentStreams {
     pub(crate) fn streamed_file_ids(&self) -> impl Iterator<Item = usize> + '_ {
         self.streams.iter().map(|s| s.value().file_id)
     }
+}
+
+#[test]
+fn reserve_only_extends_background_demand_within_one_active_reader() {
+    const MIB: u64 = 1024 * 1024;
+    let lengths = Lengths::new(800 * MIB, (4 * MIB) as u32).unwrap();
+    let mut stream = StreamState {
+        file_id: 1,
+        file_abs_offset: 100 * MIB,
+        file_len: 400 * MIB,
+        position: 40 * MIB,
+        reserve: 16 * MIB..160 * MIB,
+        waker: None,
+    };
+    let pieces = |s: &StreamState, exclusive| s.queue(&lengths, exclusive)
+        .map(|p| p.get()).collect::<Vec<_>>();
+    assert_eq!(stream.urgent(&lengths), 35..38);
+    assert_eq!(pieces(&stream, true), (35..65).collect::<Vec<_>>());
+    assert_eq!(pieces(&stream, false), (35..39).collect::<Vec<_>>());
+    stream.position = 0; // a seek outside the reserve
+    assert_eq!(pieces(&stream, true), (25..29).collect::<Vec<_>>());
+    stream.file_len = 44 * MIB; // a short ranged request
+    stream.position = 40 * MIB;
+    assert_eq!(pieces(&stream, true), vec![35]);
+    stream.position = stream.file_len;
+    assert!(pieces(&stream, true).is_empty());
 }
 
 pub struct FileStream {
@@ -343,6 +378,17 @@ impl Drop for FileStream {
 }
 
 impl ManagedTorrent {
+    /// Allow one advancing playback reader to fill spare slots during
+    /// bursts. This neither creates a reader nor starts a transfer by
+    /// itself. When a pack has competing readers, use normal demand.
+    pub fn set_stream_reserve(&self, file_id: usize, reserve: std::ops::Range<u64>) {
+        let Ok(streams) = self.streams() else { return };
+        let exclusive = streams.streams.len() == 1;
+        for mut reader in streams.streams.iter_mut().filter(|s| s.file_id == file_id) {
+            reader.reserve = if exclusive { reserve.clone() } else { 0..0 };
+        }
+    }
+
     /// Read only locally verified bytes up to the next piece boundary.
     /// A miss never activates a stream, wakes peers or changes priorities.
     /// Call on a blocking worker. A recycled slot is a miss as well.
@@ -524,6 +570,7 @@ impl ManagedTorrent {
             StreamState {
                 file_id,
                 position: 0,
+                reserve: 0..0,
                 waker: None,
                 file_len: fd_len,
                 file_abs_offset: fd_offset,

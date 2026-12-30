@@ -39,13 +39,33 @@ Leave normal downloads and seeders on the general scheduler.
 
 - Requests follow open readers (16 MiB each, 8 MiB urgent). Keep idle
   peers available between requests without downloading the remaining file.
+  An advancing playback session can set a file-relative reserve on a
+  single reader. Extend only its background queue, within the supplied
+  range. Ignore that extension with competing readers or after a seek
+  outside the reserve. The range never overrides the HTTP read limit.
   Release the piece tracker before looking up peers after file selection
   changes. A peer requester can hold the peer lock while taking the tracker.
+- A file selection change preserves received blocks. Keep pieces with
+  pending writes or verification out of the queue. A prefetch can release
+  and a new session reselect the same episode between two blocks of a
+  piece. Losing the earlier blocks at that point prevents verification.
+  Abandoned transfers and hash failures still clear their partial state.
+- While a reader is open and no live peers remain, retry a recent
+  contributor at the initial jittered delay. Only a verified piece
+  extends that peer's grace period of 270 seconds. This matches Core's
+  maximum reserve. Keep ordinary backoff for unproven peers and
+  non-streaming downloads.
 - `storage/filesystem/window.rs` assigns whole pieces to temporary slots
   before writing and makes them readable only after verification. Invalidate
   the previous occupant before reusing a slot. Check ownership under the
   slot lock during reads, including uploads. A lost piece makes a stream
   wait again. `read_verified` allows caption reads without adding demand.
+- The first reservation on a new window sees the verified byte count
+  from the tracker. Deduct it from the per-torrent durable allowance.
+  Charge new boundary writes and resume promotions before I/O. Keep
+  retrying a partial boundary in the same backing file. After the
+  allowance is spent, route new openings and file boundaries through the
+  shared slots too. Never promote part of a piece spanning two files.
 - `bitv.rs` masks temporary pieces from every snapshot. Only promote a
   piece after writing the whole piece to its durable location. On pause
   release the window, clear the corresponding have bits and flush the last

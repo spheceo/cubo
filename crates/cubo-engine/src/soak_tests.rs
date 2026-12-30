@@ -748,6 +748,8 @@ async fn playback_soak() {
 /// seeder address, magnets) next to them.
 ///
 /// `CUBO_LAB_DIR=/path/with/mkvs cargo test -p cubo-engine browser_lab -- --ignored --nocapture`
+/// CUBO_LAB_PIECE_KIB is a single size or one per file in filename order.
+/// CUBO_LAB_CACHE_MIB defaults to the 1 GiB playback budget.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "interactive: serves fixture sessions for browser testing"]
 async fn browser_lab() {
@@ -758,6 +760,12 @@ async fn browser_lab() {
     let dir = PathBuf::from(std::env::var("CUBO_LAB_DIR").expect("CUBO_LAB_DIR"));
     let minutes = env_f64("CUBO_LAB_MINUTES", 30.0);
     let upload_kbps = env_f64("CUBO_LAB_UPLOAD_KBPS", 400.0) as u32;
+    let cache_mib = env_f64("CUBO_LAB_CACHE_MIB", 1024.0) as u64;
+    let piece_sizes: Vec<u32> = std::env::var("CUBO_LAB_PIECE_KIB")
+        .unwrap_or_else(|_| (PIECE_BYTES / 1024).to_string())
+        .split(',')
+        .map(|size| size.trim().parse::<u32>().expect("piece size in KiB") * 1024)
+        .collect();
     let seeder = Session::new_with_opts(
         dir.clone(),
         SessionOptions {
@@ -781,13 +789,14 @@ async fn browser_lab() {
         .filter(|path| matches!(path.extension().and_then(|ext| ext.to_str()), Some("mkv" | "mp4")))
         .collect();
     files.sort();
-    for file in &files {
+    assert!(piece_sizes.len() == 1 || piece_sizes.len() == files.len());
+    for (i, file) in files.iter().enumerate() {
         let name = file.file_name().unwrap().to_string_lossy().into_owned();
-        let torrent = seed(&seeder, file, &name, upload_kbps).await;
+        let torrent = seed_with_pieces(&seeder, file, &name, upload_kbps, piece_sizes[i % piece_sizes.len()]).await;
         magnets.insert(name, Value::String(torrent.magnet));
     }
     let root = std::env::temp_dir().join(format!("cubo-lab-core-{}", uuid::Uuid::new_v4()));
-    let core = spawn_test_core(&root, 20 * 1024 * 1024 * 1024).await;
+    let core = spawn_test_core(&root, cache_mib * 1024 * 1024).await;
     let lab = json!({
         "core": core.base_url,
         "token": core.token,
@@ -1443,6 +1452,72 @@ async fn rolling_playback_window() {
     assert!((24 * MIB..=32 * MIB).contains(&kept), "retained {kept}");
     eprintln!("released: {} bytes, verified: {kept}", used().await);
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A pack can exhaust the budget even when each file is smaller than
+/// the window. The odd sizes force pieces shared between two episodes.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "local season-pack storage and byte-integrity test"]
+async fn rolling_playback_window_across_a_season() {
+    const MIB: usize = 1024 * 1024;
+    const LEN: usize = 25 * MIB + 12345;
+    const COUNT: u8 = 18;
+    let Some(fixture) = fixture_mp4(31) else { return };
+    let root = std::env::temp_dir().join(format!("cubo-season-{}", uuid::Uuid::new_v4()));
+    let seed_root = root.join("seed");
+    let pack = seed_root.join("Season");
+    std::fs::create_dir_all(&pack).unwrap();
+    let mut data = std::fs::read(fixture).unwrap();
+    data.extend_from_slice(&((LEN - data.len()) as u32).to_be_bytes());
+    data.extend_from_slice(b"free");
+    let start = data.len();
+    data.resize(LEN, 0);
+    for episode in 1..=COUNT {
+        data[start..].fill(episode);
+        std::fs::write(pack.join(format!("Test.S01E{episode:02}.mp4")), &data).unwrap();
+    }
+    let seeder = loopback_seeder(&seed_root).await;
+    let torrent = seed_with_pieces(&seeder, &pack, "Season", 96 * 1024, 4 * MIB as u32).await;
+    let peer = seeder.listen_addr().unwrap();
+    let store = root.join("core");
+    let check = async |client: &Client, episode: u8| {
+        let (ready, _) = open_session(client, json!({
+            "magnet": torrent.magnet, "peers": [peer], "hevc": false,
+            "mediaKey": format!("tv:123:1:{episode}"),
+        })).await;
+        let id = ready["id"].as_str().unwrap();
+        assert_eq!(ready["fileBytes"], LEN);
+        let bytes = client.http.get(client.media_url(id, "stream"))
+            .send().await.unwrap().error_for_status().unwrap().bytes().await.unwrap();
+        assert_eq!(bytes.len(), LEN);
+        assert!(bytes[..start] == data[..start]);
+        assert!(bytes[start..].iter().all(|byte| *byte == episode), "wrong bytes in episode {episode}");
+        let (_, cache) = client.json(reqwest::Method::GET, "/v1/cache", None).await;
+        let used = cache["usedBytes"].as_u64().unwrap();
+        // Allow for filesystem allocation rounding at episode boundaries.
+        assert!(used <= 385 * MIB as u64, "episode {episode} took {used} bytes");
+        client.json(reqwest::Method::DELETE, &format!("/v1/sessions/{id}"), None).await;
+        used
+    };
+    let core = spawn_test_core(&store, 1024 * MIB as u64).await;
+    let client = Client::new(&core);
+    let mut peak = 0;
+    for episode in 1..=COUNT {
+        peak = peak.max(check(&client, episode).await);
+    }
+    assert!(peak >= 380 * MIB as u64, "the test never filled both windows");
+    wait_until("season scratch was released", async || {
+        let (_, cache) = client.json(reqwest::Method::GET, "/v1/cache", None).await;
+        cache["usedBytes"].as_u64().unwrap() <= 193 * MIB as u64
+    }).await;
+    // Real saved bits, a new torrent handle, and a previously retired
+    // episode. A stale bit would hand the player zeros or another episode.
+    let restarted = spawn_test_core(&store, 1024 * MIB as u64).await;
+    let after = check(&Client::new(&restarted), COUNT - 1).await;
+    assert!(after <= 225 * MIB as u64);
+    eprintln!("season peak {peak} bytes, after restart and replay {after} bytes");
+    let _ = std::fs::remove_dir_all(root);
 }
 
 /// Exercise real Matroska packets, selection, authenticated transport and a

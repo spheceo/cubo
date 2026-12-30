@@ -105,11 +105,11 @@ impl TorrentStorage for FilesystemStorage {
         self.window.as_ref()?.metadata()
     }
 
-    fn try_reserve_piece(&self, piece: ValidPieceIndex) -> anyhow::Result<bool> {
+    fn try_reserve_piece(&self, piece: ValidPieceIndex, have_bytes: u64) -> anyhow::Result<bool> {
         Ok(self
             .window
             .as_ref()
-            .is_none_or(|window| window.reserve(piece)))
+            .is_none_or(|window| window.reserve(piece, have_bytes)))
     }
 
     fn release_piece_reservation(&self, piece: ValidPieceIndex) {

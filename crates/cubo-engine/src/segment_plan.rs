@@ -16,7 +16,7 @@ pub const TARGET_SECONDS: f64 = 6.0;
 const OPENING_TARGETS: [f64; 4] = [2.0, 4.0, 4.0, 4.0];
 /// Without a keyframe index the grid must be coarse enough that almost every
 /// cell contains a keyframe.
-const GRID_SECONDS: f64 = 10.0;
+pub(crate) const GRID_SECONDS: f64 = 10.0;
 /// A final sliver shorter than this merges into the previous segment.
 const MIN_TAIL_SECONDS: f64 = 1.0;
 /// ffmpeg may report a fragment's decode time slightly before the keyframe's

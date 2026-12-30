@@ -404,26 +404,34 @@ mod tests {
         let path = std::env::var("CUBO_FMP4_FIXTURE").expect("CUBO_FMP4_FIXTURE");
         let bytes = std::fs::read(path).unwrap();
         let mut splitter = Fmp4Splitter::new();
-        let mut events = Vec::new();
+        let mut emitted = 0;
+        let mut fragments = 0;
         // Odd chunk sizes exercise box reassembly.
         for chunk in bytes.chunks(7919) {
-            events.extend(splitter.push(chunk).unwrap());
-        }
-        let mut total = 0;
-        for event in &events {
-            match event {
-                Fmp4Event::Init(init) => {
-                    eprintln!("init {} bytes", init.len());
-                    total += init.len();
-                }
-                Fmp4Event::Fragment(fragment) => {
-                    eprintln!("fragment {:.3}..{:.3} {} bytes", fragment.video_start, fragment.video_end, fragment.bytes.len());
-                    total += fragment.bytes.len();
-                }
-                Fmp4Event::Media { bytes, .. } => total += bytes.len(),
+            for event in splitter.push(chunk).unwrap() {
+                let part = match event {
+                    Fmp4Event::Init(init) => init,
+                    Fmp4Event::Fragment(fragment) => {
+                        fragments += 1;
+                        fragment.bytes
+                    }
+                    Fmp4Event::Media { bytes, .. } => bytes,
+                };
+                assert!(bytes[emitted..].starts_with(&part), "output differs at byte {emitted}");
+                emitted += part.len();
             }
         }
-        assert_eq!(total, bytes.len(), "every byte lands in init or a fragment");
+        splitter.finish().unwrap();
+        assert!(fragments > 0, "no fragments in fixture");
+        // ffmpeg can append a file-wide random access index after the
+        // final mdat. It belongs to neither the init nor an HLS segment.
+        let tail = &bytes[emitted..];
+        if !tail.is_empty() {
+            let (kind, size) = peek_box(tail).unwrap().expect("truncated trailer");
+            assert_eq!(&kind, b"mfra", "unexpected bytes after the last fragment");
+            assert_eq!(size as usize, tail.len(), "expected one complete index");
+        }
+        eprintln!("{fragments} fragments, {emitted} bytes verified, {} index bytes", tail.len());
     }
 
     #[test]
