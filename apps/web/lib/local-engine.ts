@@ -83,6 +83,7 @@ export interface LocalEngineConnection {
   port: number | null;
   token: string;
   version: string;
+  timeZone?: string;
   /** True when this Core has ffmpeg and can remux MKV/incompatible-audio sources. */
   transcode: boolean;
   /** True when Core runs playback sessions (`/v1/sessions`): full-length
@@ -103,6 +104,7 @@ export function sameCoreConnection(
 ): boolean {
   return current?.baseUrl === next.baseUrl && current.port === next.port
     && current.token === next.token && current.version === next.version
+    && current.timeZone === next.timeZone
     && current.transcode === next.transcode && current.sessions === next.sessions
     && current.nativePlayer === next.nativePlayer && current.webUrl === next.webUrl;
 }
@@ -220,6 +222,7 @@ async function readEndpoint(baseUrl: string): Promise<LocalEngineConnection> {
       transcode?: boolean;
       sessions?: boolean;
       nativePlayer?: boolean;
+      timeZone?: string | null;
       pairingRequired?: boolean;
       webUrl?: string | null;
     };
@@ -246,6 +249,7 @@ async function readEndpoint(baseUrl: string): Promise<LocalEngineConnection> {
       port: new URL(baseUrl).port ? Number(new URL(baseUrl).port) : null,
       token,
       version: health.version ?? 'unknown',
+      timeZone: health.timeZone ?? undefined,
       transcode: health.transcode === true,
       sessions: health.sessions === true,
       nativePlayer: health.nativePlayer === true,
@@ -947,16 +951,17 @@ export async function setWatchLater(
   return (await response.json()) as CoreLibrarySnapshot;
 }
 
-export async function removeHistoryItem(
+export async function setContinueWatching(
   engine: LocalEngineConnection,
   key: string,
+  visible: boolean,
 ): Promise<CoreLibrarySnapshot> {
   const response = await engineFetch(
     engine,
-    `/v1/library/history/${encodeURIComponent(key)}`,
-    { method: 'DELETE' },
+    `/v1/library/continue-watching/${encodeURIComponent(key)}`,
+    { method: visible ? 'PUT' : 'DELETE' },
   );
-  if (!response.ok) throw new Error(`Could not remove that title (${response.status})`);
+  if (!response.ok) throw new Error(`Could not update Continue Watching (${response.status})`);
   return (await response.json()) as CoreLibrarySnapshot;
 }
 

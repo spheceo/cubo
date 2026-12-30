@@ -2,6 +2,7 @@ import { backdropUrl, titleHref, watchHref, type MediaDetails } from '@cubo/core
 import { formatNextEpisodeLabel } from '@/lib/air-date';
 import gsap from 'gsap';
 import { useEffect, useRef, useState } from 'react';
+import { IoCompassOutline } from 'react-icons/io5';
 import { IoMdInformationCircleOutline } from 'react-icons/io';
 import { Link } from '@/components/link';
 import { formatRuntime } from '@/lib/format';
@@ -13,7 +14,10 @@ import { WatchLaterButton } from './watch-later-button';
 import { WatchPlayLink } from './watch-play-link';
 
 /** Kino splits titles on a colon so the subtitle carries the display weight. */
-export function HeroTitle({ title }: { title: string }) {
+export function HeroTitle({ title, compact = false }: { title: string; compact?: boolean }) {
+  if (compact) {
+    return <h1 className="max-w-[18ch] text-balance text-[clamp(2.5rem,6.5vw,5.75rem)] font-bold leading-[1.04] tracking-tight [overflow-wrap:anywhere]">{title}</h1>;
+  }
   const [main, ...rest] = title.split(':');
 
   if (rest.length === 0) {
@@ -31,10 +35,14 @@ export function HeroTitle({ title }: { title: string }) {
 export function FeaturedHero({
   item,
   kind: kindOverride,
+  home = false,
+  personalized = false,
   partial = false,
 }: {
   item: MediaDetails;
   kind?: string;
+  home?: boolean;
+  personalized?: boolean;
   /** Only what the list knew so far; the rest is on its way. */
   partial?: boolean;
 }) {
@@ -47,9 +55,9 @@ export function FeaturedHero({
   const image = backdropUrl(item.backdropPath, 'w1280');
   const year = item.releaseDate.slice(0, 4);
   const nextAirs = item.nextEpisode ? formatNextEpisodeLabel(item.nextEpisode) : null;
-  const kind =
-    kindOverride ??
-    (item.mediaType === 'tv' ? (nextAirs ?? 'Featured Show') : 'Featured Movie');
+  const kind = personalized
+    ? (item.mediaType === 'tv' ? 'TV Show' : 'Movie')
+    : kindOverride ?? (item.mediaType === 'tv' ? (nextAirs ?? 'Featured Show') : 'Featured Movie');
   const { library } = useCore();
   const resume = latestHistoryForTitle(library?.history, item.mediaType, item.id);
   const firstSeason = item.mediaType === 'tv' ? (item.seasons[0]?.seasonNumber ?? 1) : undefined;
@@ -121,15 +129,15 @@ export function FeaturedHero({
   }, [previewing]);
 
   return (
-    <div className="relative h-[82dvh] overflow-hidden">
-      <div className="relative h-full w-full overflow-hidden">
+    <div className={home ? 'relative flex min-h-[max(510px,64dvh)] overflow-hidden' : 'relative h-[82dvh] overflow-hidden'}>
+      <div className={home ? 'relative flex w-full overflow-hidden' : 'relative h-full w-full overflow-hidden'}>
         {image ? (
           <img
             ref={artworkRef}
             src={image}
             alt=""
             fetchPriority="high"
-            className="absolute inset-0 h-full w-full object-cover"
+            className={`absolute inset-0 h-full w-full object-cover ${home ? 'object-[center_20%]' : ''}`}
           />
         ) : (
           <div className="absolute inset-0 bg-surface" />
@@ -137,18 +145,23 @@ export function FeaturedHero({
         <AutoPreview
           item={item}
           videoClassName="absolute inset-0 h-full w-full object-cover"
-          controlClassName="absolute bottom-10 right-10 z-20"
+          controlClassName={home ? 'absolute right-6 top-28 z-20 sm:bottom-10 sm:right-10 sm:top-auto' : 'absolute bottom-10 right-10 z-20'}
           onActiveChange={setPreviewing}
         />
 
-        <div className="relative z-10 flex h-full w-full flex-col justify-end px-6 pb-6 pt-10 sm:px-10">
-          <div className="w-[600px] max-w-full space-y-5">
+        <div className={`relative z-10 flex w-full flex-col justify-end px-6 sm:px-10 ${home ? 'pb-8 pt-28 sm:pb-10' : 'h-full pb-6 pt-10'}`}>
+          <div className={`w-[600px] max-w-full ${home ? 'space-y-4' : 'space-y-5'}`}>
             <div ref={titleRef} className="will-change-transform">
-            <HeroTitle title={item.title} />
-          </div>
+              {personalized ? (
+                <p className="mb-3 flex items-center gap-2 font-semibold sm:text-lg">
+                  <IoCompassOutline size={21} aria-hidden /> Picked for you
+                </p>
+              ) : null}
+              <HeroTitle title={item.title} compact={home} />
+            </div>
 
             <div ref={detailsRef} className="overflow-hidden">
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <h2 className="text-xl font-semibold">{kind}</h2>
                 {details.map((detail) => (
                   <div key={detail} className="flex items-center gap-2">
@@ -163,7 +176,7 @@ export function FeaturedHero({
               <p className="line-clamp-3">{item.overview}</p>
             </div>
 
-            <div className="flex flex-wrap items-center gap-4">
+            <div className={`flex flex-wrap items-center ${home ? 'gap-3' : 'gap-4'}`}>
               <WatchPlayLink href={playHref} label={playLabel} progress={resume?.progress ?? 0} />
               {item.mediaType === 'tv' && item.seasons.length > 0 ? (
                 <EpisodeList

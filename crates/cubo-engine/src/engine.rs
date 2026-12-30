@@ -785,9 +785,12 @@ fn bridge_router(state: BridgeState) -> Router {
         .route("/v1/library/progress", post(record_playback))
         .route("/v1/library/watch-later", post(update_watch_later))
         .route(
-            "/v1/library/history/{key}",
-            axum::routing::delete(remove_history_item),
+            "/v1/library/continue-watching/{key}",
+            put(set_continue_watching).delete(set_continue_watching),
         )
+        // Older tabs send DELETE on history for the card's ×. Make that
+        // non-destructive too when they reconnect to an upgraded Core.
+        .route("/v1/library/history/{key}", axum::routing::delete(set_continue_watching))
         .route("/v1/cache", get(cache_status).delete(clear_cache))
         .route("/v1/cache/settings", put(update_cache_settings))
         .route(
@@ -945,6 +948,7 @@ async fn health(
     let mut body = json!({
         "name": "cubo-core",
         "version": env!("CARGO_PKG_VERSION"),
+        "timeZone": iana_time_zone::get_timezone().ok(),
         "engine": "rqbit",
         "engineVersion": librqbit::version(),
         "webUrl": state.web_origin,
@@ -1122,15 +1126,16 @@ async fn update_watch_later(
     }
 }
 
-async fn remove_history_item(
+async fn set_continue_watching(
     State(state): State<BridgeState>,
     headers: HeaderMap,
+    method: Method,
     Path(key): Path<String>,
 ) -> Response {
     if !is_authorized(&state, &headers) {
         return unauthorized();
     }
-    match state.store.remove_history_item(&key).await {
+    match state.store.set_continue_watching(&key, method == Method::PUT).await {
         Ok(snapshot) => Json(snapshot).into_response(),
         Err(error) => bridge_error(StatusCode::INTERNAL_SERVER_ERROR, error),
     }

@@ -72,7 +72,12 @@ re-encodes it; the player decodes on the viewing Mac.
   If the estimate rose past 40 seconds during that transfer, allow
   another half-piece interval within the same 30-second cap. Remember
   the previous transfer when the rate drops just before verification.
-  A completed or idle converter and a cached start need no extra buffering.
+  A cold resume can also start just two seconds before the end of a
+  segment on a faster source. For a measured 2–8 second piece transfer,
+  wait only for the uncovered fraction plus 750 ms of conversion margin.
+  This requires newly verified bytes and at least a second spent waiting
+  for the first media. A completed or idle converter and a cached start
+  need no extra buffering.
   A slow probe with no usable speed estimate gets up to 20 seconds to
   establish a rate while there is still no playable media.
   This uses the existing storage window.

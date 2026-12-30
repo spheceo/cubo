@@ -198,3 +198,23 @@ test('a stall Core cannot feed moves on even when the swarm looks fast', () => {
   assert.equal(stuckAtPlayhead(open, 60_000, 12), false);
   assert.equal(stuckAtPlayhead([{ start: 0, end: 50_000 }], 60_000, 0), false);
 });
+
+test('a cold resume two seconds from a segment boundary covers a three-second transfer', () => {
+  const pieceBytes = 16 * 1024 * 1024;
+  const start = {
+    mode: 'hls', timeline: { downloadedBytesAtReady: 2 * pieceBytes, readyMs: 6674 },
+    torrent: { downloadMbps: 4.94, pieceBytes, progressBytes: 2 * pieceBytes },
+    remux: { readyAheadSeconds: 0, starvedSeconds: 0 },
+  };
+  const partial = { ...start, torrent: { ...start.torrent, progressBytes: 3 * pieceBytes },
+    remux: { readyAheadSeconds: 2.108, starvedSeconds: 0 } };
+  const gate = createStartupGate(true);
+  assert.equal(gate(start, 0, false, true), 'wait');
+  assert.equal(gate(partial, 3300, false, true), 'wait');
+  assert.equal(gate(partial, 5300, false, true), 'play');
+  assert.equal(needsStartupBuffer(partial, 35_000, 10_000, false, true), true, 'slow measured piece');
+  assert.equal(createStartupGate(false)(start, 0, false, true), 'play');
+  assert.equal(createStartupGate(true)(partial, 0, false, true), 'play', 'cached start');
+  assert.equal(needsStartupBuffer({ ...partial, remux: { readyAheadSeconds: 7, starvedSeconds: 0 } },
+    3300, 0, false, true), false);
+});

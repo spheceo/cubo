@@ -17,7 +17,7 @@ import {
   discoverLocalEngine,
   getLibrary,
   PairingRequiredError,
-  removeHistoryItem,
+  setContinueWatching,
   sameCoreConnection,
   setWatchLater,
   type LocalEngineConnection,
@@ -40,7 +40,7 @@ interface CoreContextValue {
   connect: () => Promise<LocalEngineConnection>;
   refreshLibrary: () => Promise<CoreLibrarySnapshot | null>;
   updateWatchLater: (item: WatchLaterItem, saved: boolean) => Promise<void>;
-  removeFromHistory: (key: string) => Promise<void>;
+  updateContinueWatching: (key: string, visible: boolean) => Promise<void>;
 }
 
 const CoreContext = createContext<CoreContextValue | null>(null);
@@ -188,12 +188,12 @@ export function CoreProvider({ children }: { children: React.ReactNode }) {
     [connection, connect, refreshLibrary],
   );
 
-  const removeFromHistory = useCallback(
-    async (key: string) => {
+  const updateContinueWatching = useCallback(
+    async (key: string, visible: boolean) => {
       const mutation = libraryReadRef.current.begin();
       const active = connection ?? (await connect());
       const epoch = connectionEpochRef.current;
-      const snapshot = await removeHistoryItem(active, key);
+      const snapshot = await setContinueWatching(active, key, visible);
       if (libraryReadRef.current.isCurrent(mutation)) setLibrary(snapshot);
       if (connectionRef.current === active && connectionEpochRef.current === epoch) {
         void refreshLibrary();
@@ -213,7 +213,7 @@ export function CoreProvider({ children }: { children: React.ReactNode }) {
       connect,
       refreshLibrary,
       updateWatchLater,
-      removeFromHistory,
+      updateContinueWatching,
     }),
     [
       connection,
@@ -224,7 +224,7 @@ export function CoreProvider({ children }: { children: React.ReactNode }) {
       connect,
       refreshLibrary,
       updateWatchLater,
-      removeFromHistory,
+      updateContinueWatching,
     ],
   );
 

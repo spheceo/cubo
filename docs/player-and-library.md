@@ -168,56 +168,47 @@
 - The Library schedule (`release-schedule.tsx`) covers every TV show in the
   history, not just Continue Watching, built from the cached TMDB details
   and next-episode season queries. Keep it to Week / Month / List views.
-- Home's hero is whatever is highest in Continue Watching with something
-  to play (`heroEntry`; the row's order, so a new episode leads, then the
-  title watched last). Any card in the row qualifies, however briefly
-  watched. A show caught up and waiting on its next episode gives way to
-  the next card. A movie gets the featured hero as "Continue Watching •
-  year • 37m left" with Continue. A show gets the episode strip, with
-  that season's aired episodes along the bottom
-  (`episode-strip-hero.tsx`). Picking an episode moves the hero
-  onto it without leaving the page; Play starts the picked one. That
-  title's card stays out of the Continue Watching row below. Without one,
-  Home falls back to the rotating featured hero. The hero waits for the
-  library so it never swaps a moment after the page appears.
-- The strip and backdrop move on transforms and crossfades only
-  (`CrossfadeImage` keeps the old picture until the new one covers it),
-  slowly (about 0.9 s): keep new motion off layout properties. Keep the
-  hero sparse: episode number and name under each thumbnail, nothing
-  more, and no counters. Its text is FeaturedHero's: the show's title,
-  then "Episode name • S1 E10 • 21m left" on one line (a long name
-  truncates, full name on hover; the rest never wraps), the synopsis, and
-  "Continue S1 E10" / "Watch S1 E8".
-- `CrossfadeImage` fades each new picture in with the Web Animations API
-  after `decode()`, never by flipping a class on load: a cached picture
-  loads before its first frame paints, so a CSS transition skips to the
-  end and pops. Pictures underneath stay until the newest covers them.
-- The strip drags (mouse or touch, with a little fling on release) and
-  takes trackpad sideways swipes, without changing the picked episode.
-  It opens on the viewer's episode, then stays where they leave it:
-  picking an episode, or stepping with the arrows or keys, only nudges
-  it by the least amount that shows that card in full.
-- The hero text sits just above the thumbnails. The band above them is
-  only for the picked card growing and lifting, so the strip pulls up
-  under the text (clicks pass through the empty band) and the text rises,
-  gliding with the strip, only while the picked card is under the play
-  button row or within 64 px of it (`BUTTON_CLEARANCE`): a raised card
-  only reaches that high, so a card well clear of the buttons (even under
-  the synopsis's width) leaves the text where it is.
-  The synopsis reserves no lines, so a short one lets the block sit
-  lower. The strip pages with round arrows floating at its edges on
-  hover (no fading panel: it would cover the picked card at the edge);
-  arrow keys still step episodes.
-- On arrival the strip is measured before it paints and appears where
-  it sits (`.strip-reveal`: fade and a short rise), never sliding over
-  from a guessed position; its gliding switches on only after that.
-- Hero stills are TMDB's w1280 (the originals are about 2 MB each) and
-  strip thumbnails w780, which stay sharp on 2x screens when the picked
-  one scales up. Its images are not
-  draggable, and a drag's closing click is not a pick.
-- Once idle, the strip preloads up to two full-size stills on each
-  side of the selection, two requests at a time. Cancel outstanding
-  image loads when the selection changes or the strip unmounts.
+- Removing a Continue Watching card hides that title across Home,
+  Library and the catalogue pages. The authenticated
+  `DELETE /v1/library/continue-watching/{key}` and `PUT` for Undo resolve
+  the episode key to a media type and title ID. The older history DELETE
+  also hides the title. The flag persists across restarts and a new
+  accepted playback session clears it. Keep progress, every episode,
+  saved titles, the Library schedule and recommendation history intact.
+  Core no longer drops the oldest progress after 500 items.
+- Home leaves ordinary resumes in Continue Watching, including the most
+  recent one. The card keeps its exact playhead even when an episode
+  immediately following it is scheduled today. The release banner uses
+  show artwork and only features that next episode, skipping hidden
+  shows and episodes already started. Group consecutive episodes from
+  the same release. Let the viewer switch shows using arrows, keyboard
+  focus or a horizontal swipe. Leave vertical scrolling alone.
+- Use Core's IANA time zone from health for both Home and Schedule.
+  When the zone is unavailable, fall back to the browser's. Keep bare
+  catalogue dates as calendar dates. For broadcasts, fetch at most
+  eight public country/day schedules near today from
+  [TVmaze](https://www.tvmaze.com/api) and match IMDb ID, season,
+  episode and date locally. Require both a real airtime and an offset
+  timestamp. Global streaming channels often lack times. Individually
+  confirmed provider announcements in `episode-releases.ts` apply only
+  to the specified episodes and dates. Never infer a service-wide hour.
+- The release clock counts down and then reads "Just released" until
+  the first episode has an eligible source. With only a date, use
+  "Scheduled today". The ticket and Play appear once a source passes
+  the player's existing device and audio filters. Recheck every two
+  minutes while visible. The same check lets the Next episode prompt
+  offer a same-day successor without waiting for midnight.
+- On quiet days, the Home hero rotates among eligible unseen picks
+  with the compass label. With no evidence use regular featured titles.
+  Rank up to four recently watched titles by recency and progress with
+  diminishing returns for long series. Use cached related and similar
+  lists, genre overlap, synopsis word stems and vote-weighted ratings.
+  Match viewing data locally and exclude every started title. A "Because
+  you watched" row only credits titles that contributed to its results.
+  A separate "Picked for you" row can surface other matches without
+  repeating the first row or the hero. Slow or failed lookups must leave
+  the rest of Home usable. No model, embedding database or account is
+  required.
 - Play previews only in visible heroes when motion is enabled. Stop
   playback and release the video source on scroll-away or tab hide.
   Reuse a daily clip before requesting new sources. See

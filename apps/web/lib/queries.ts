@@ -66,6 +66,13 @@ export const tmdbQueries = {
       queryKey: ['tmdb', 'details', mediaType, id],
       queryFn: () => catalog.tmdb.details(mediaType, id),
     }),
+  related: (mediaType: MediaType, id: number) =>
+    queryOptions({
+      queryKey: ['tmdb', 'related', mediaType, id],
+      queryFn: () => catalog.tmdb.related(mediaType, id),
+      staleTime: 60 * 60 * 1000,
+      retry: false,
+    }),
   season: (showId: number, seasonNumber: number) =>
     queryOptions({
       queryKey: ['tmdb', 'season', showId, seasonNumber],

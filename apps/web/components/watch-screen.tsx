@@ -253,6 +253,7 @@ export function WatchScreen({
   season,
   episode,
   seasons,
+  todaySuccessor,
 }: {
   fullscreenTargetRef: RefObject<HTMLDivElement | null>;
   mediaType: MediaType;
@@ -269,6 +270,7 @@ export function WatchScreen({
   season?: number;
   episode?: number;
   seasons?: SeasonSummary[];
+  todaySuccessor?: boolean;
 }) {
   const core = useCore();
   const refreshLibrary = core.refreshLibrary;
@@ -805,7 +807,7 @@ export function WatchScreen({
             closeSession(connection, created.id);
             return;
           }
-          const startupGate = createStartupGate();
+          const startupGate = createStartupGate(startAt > 0);
           const ready = await waitForSession(connection, created.id, {
             signal: racer.abort.signal,
             acceptReady: (status) => {
@@ -1338,9 +1340,9 @@ export function WatchScreen({
   const nextEpisode = useMemo(
     () =>
       mediaType === 'tv' && season != null && episode != null
-        ? resolveNextEpisode(seasons, currentSeasonEpisodes.data, season, episode)
+        ? resolveNextEpisode(seasons, currentSeasonEpisodes.data, season, episode, todaySuccessor)
         : null,
-    [mediaType, season, episode, currentSeasonEpisodes.data, seasons],
+    [mediaType, season, episode, currentSeasonEpisodes.data, seasons, todaySuccessor],
   );
 
   // Episodes narrate their recap and teaser ("Previously on…", "Coming

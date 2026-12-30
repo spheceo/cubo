@@ -60,6 +60,11 @@ test-cache-ui:
     bun --filter '@cubo/web' build
     node scripts/test-cache-ui.mjs
 
+# Exercise Home with simulated metadata and a separate Core time zone
+test-home-ui:
+    bun --filter '@cubo/web' build
+    node scripts/test-home-ui.mjs
+
 # Exercise the built player against a real isolated Core and paced local peers.
 test-playback-ui profile="all":
     bun --filter '@cubo/web' build

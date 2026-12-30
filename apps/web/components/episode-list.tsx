@@ -11,6 +11,7 @@ import { LuGalleryVerticalEnd } from 'react-icons/lu';
 import { Dropdown } from '@/components/dropdown';
 import { Link } from '@/components/link';
 import { useCore } from '@/components/core-provider';
+import { releaseStatus, type EpisodeRelease } from '@/lib/episode-releases';
 import { formatNextEpisodeLabel } from '@/lib/air-date';
 import { historyForEpisode } from '@/lib/library';
 import { tmdbQueries } from '@/lib/queries';
@@ -22,12 +23,16 @@ export function EpisodeList({
   initialSeason,
   initialEpisodes,
   size = 'lg',
+  appearance = 'default',
+  release,
 }: {
   showId: number;
   seasons: SeasonSummary[];
   initialSeason: number;
   initialEpisodes?: Episode[];
   size?: 'md' | 'lg';
+  appearance?: 'default' | 'primary' | 'round';
+  release?: EpisodeRelease;
 }) {
   const dialogRef = useRef<HTMLDialogElement>(null);
   const [season, setSeason] = useState(initialSeason);
@@ -58,12 +63,15 @@ export function EpisodeList({
       <button
         type="button"
         onClick={openDialog}
-        className={`flex items-center justify-center rounded-full bg-surface font-semibold text-white transition-colors hover:bg-control ${
-          size === 'lg' ? 'h-14 gap-3 px-7' : 'h-12 gap-2 px-5'
+        aria-label={appearance === 'default' ? 'Episodes' : 'View episodes'}
+        className={`flex cursor-pointer items-center justify-center rounded-full font-semibold transition-colors ${
+          appearance === 'primary' ? 'h-12 gap-2 bg-white px-6 text-black hover:bg-white/90'
+            : appearance === 'round' ? 'size-11 bg-white/10 text-white backdrop-blur-md hover:bg-white/20'
+            : `bg-surface text-white hover:bg-control ${size === 'lg' ? 'h-14 gap-3 px-7' : 'h-12 gap-2 px-5'}`
         }`}
       >
         <LuGalleryVerticalEnd size={size === 'lg' ? 22 : 20} />
-        Episodes
+        {appearance === 'primary' ? 'View episodes' : appearance === 'default' ? 'Episodes' : null}
       </button>
 
       <dialog
@@ -116,6 +124,7 @@ export function EpisodeList({
                   key={episode.id}
                   showId={showId}
                   episode={episode}
+                  release={release}
                   watched={historyForEpisode(
                     library?.history,
                     showId,
@@ -142,6 +151,7 @@ export function EpisodeRow({
   showId,
   episode,
   watched,
+  release,
   active = false,
   compact = false,
   onNavigate,
@@ -149,68 +159,84 @@ export function EpisodeRow({
   showId: number;
   episode: Episode;
   watched?: LibraryItem;
+  release?: EpisodeRelease;
   active?: boolean;
   compact?: boolean;
   onNavigate?: () => void;
 }) {
   const still = stillUrl(episode.stillPath, 'w300');
-  const airs = formatNextEpisodeLabel(episode);
+  const inBatch = release && release.season === episode.seasonNumber
+    && episode.episodeNumber >= release.first && episode.episodeNumber <= release.last;
+  const locked = inBatch && !release.ready;
+  const airs = inBatch
+    ? (release.ready && episode.episodeNumber !== release.first ? null : releaseStatus(release, Date.now()))
+    : formatNextEpisodeLabel(episode);
   const progress = watched ? Math.min(1, watched.completed ? 1 : watched.progress) : 0;
+  const className = `group flex rounded-xl transition-colors ${locked ? '' : 'hover:bg-control'} ${
+    compact ? 'gap-3 p-2.5' : 'gap-4 p-3'
+  } ${active ? 'bg-control' : ''}`;
+  const contents = (
+    <>
+      <div
+        className={`relative aspect-video shrink-0 self-start overflow-hidden rounded-xl border bg-surface ${
+          compact ? 'w-28 border-white/10' : 'w-32 border-white/10 sm:w-44'
+        }`}
+      >
+        {still ? (
+          <img
+            src={still}
+            alt=""
+            loading="lazy"
+            className={`h-full w-full object-cover transition-transform duration-300 group-hover:scale-105 ${
+              watched?.completed ? 'opacity-70' : ''
+            }`}
+          />
+        ) : (
+          <div className="flex h-full w-full items-center justify-center">
+            <IoCalendarOutline size={28} className="text-white/20" aria-hidden />
+          </div>
+        )}
+        {watched?.completed ? (
+          <div
+            className="absolute right-2 top-2 flex h-6 w-6 items-center justify-center rounded-full bg-black/70 text-white"
+            aria-label="Watched"
+          >
+            <IoCheckmark size={15} />
+          </div>
+        ) : progress > 0 ? (
+          <div className="absolute inset-x-0 bottom-0 h-1 bg-black/45" aria-hidden>
+            <div
+              className="h-full bg-star"
+              style={{ width: `${Math.max(4, Math.round(progress * 100))}%` }}
+            />
+          </div>
+        ) : null}
+      </div>
+      <div className="min-w-0 flex-1">
+        <div className="flex items-baseline gap-2">
+          <span className="text-sm text-faint">E{episode.episodeNumber}</span>
+          <p className="truncate font-semibold">{episode.name}</p>
+        </div>
+        {airs ? <p className="mt-1 text-sm text-white/70">{airs}</p> : null}
+        <p className="mt-2 line-clamp-2 text-sm leading-6 text-white/60">
+          {episode.overview || 'No description available.'}
+        </p>
+      </div>
+    </>
+  );
   return (
     <li>
-      <Link
-        href={`/watch/tv/${showId}?season=${episode.seasonNumber}&episode=${episode.episodeNumber}`}
-        onClick={onNavigate}
-        className={`group flex rounded-xl transition-colors hover:bg-control ${
-          compact ? 'gap-3 p-2.5' : 'gap-4 p-3'
-        } ${active ? 'bg-control' : ''}`}
-      >
-        <div
-          className={`relative aspect-video shrink-0 self-start overflow-hidden rounded-xl border bg-surface ${
-            compact ? 'w-28 border-white/10' : 'w-32 border-white/10 sm:w-44'
-          }`}
+      {locked ? (
+        <div className={className} aria-disabled="true">{contents}</div>
+      ) : (
+        <Link
+          href={`/watch/tv/${showId}?season=${episode.seasonNumber}&episode=${episode.episodeNumber}`}
+          onClick={onNavigate}
+          className={className}
         >
-          {still ? (
-            <img
-              src={still}
-              alt=""
-              loading="lazy"
-              className={`h-full w-full object-cover transition-transform duration-300 group-hover:scale-105 ${
-                watched?.completed ? 'opacity-70' : ''
-              }`}
-            />
-          ) : (
-            <div className="flex h-full w-full items-center justify-center">
-              <IoCalendarOutline size={28} className="text-white/20" aria-hidden />
-            </div>
-          )}
-          {watched?.completed ? (
-            <div
-              className="absolute right-2 top-2 flex h-6 w-6 items-center justify-center rounded-full bg-black/70 text-white"
-              aria-label="Watched"
-            >
-              <IoCheckmark size={15} />
-            </div>
-          ) : progress > 0 ? (
-            <div className="absolute inset-x-0 bottom-0 h-1 bg-black/45" aria-hidden>
-              <div
-                className="h-full bg-star"
-                style={{ width: `${Math.max(4, Math.round(progress * 100))}%` }}
-              />
-            </div>
-          ) : null}
-        </div>
-        <div className="min-w-0 flex-1">
-          <div className="flex items-baseline gap-2">
-            <span className="text-sm text-faint">E{episode.episodeNumber}</span>
-            <p className="truncate font-semibold">{episode.name}</p>
-          </div>
-          {airs ? <p className="mt-1 text-sm text-white/70">{airs}</p> : null}
-          <p className="mt-2 line-clamp-2 text-sm leading-6 text-white/60">
-            {episode.overview || 'No description available.'}
-          </p>
-        </div>
-      </Link>
+          {contents}
+        </Link>
+      )}
     </li>
   );
 }

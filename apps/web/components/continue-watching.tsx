@@ -1,16 +1,13 @@
 import { backdropUrl, logoUrl, type LibraryItem } from '@cubo/core';
-import { useQueries } from '@tanstack/react-query';
 import gsap from 'gsap';
 import { useEffect, useRef, useState } from 'react';
-import { IoClose } from 'react-icons/io5';
+import { IoCalendarOutline, IoClose, IoTicketOutline, IoTimeOutline } from 'react-icons/io5';
 import { ConfirmDialog } from '@/components/confirm-dialog';
 import { Link } from '@/components/link';
-import {
-  continueWatchingCandidates,
-  continueWatchingEntries,
-  finishedShowIds,
-  type ContinueWatchingEntry,
-} from '@/lib/library';
+import type { ContinueWatchingEntry } from '@/lib/library';
+import { dateOffset, releaseStatus } from '@/lib/episode-releases';
+import { parseCalendarDate } from '@/lib/air-date';
+import { useContinueWatching } from '@/lib/use-continue-watching';
 import { queryClient, tmdbQueries } from '@/lib/queries';
 import { prefetchTitle } from '@/lib/source-prefetch';
 import { useCore } from './core-provider';
@@ -77,40 +74,24 @@ function animateRemoveFromGrid(grid: HTMLElement, card: HTMLElement): Promise<vo
   });
 }
 
-/** Continue Watching's cards, shared by the row and the home hero.
- *  `settled` once the shows whose cards hang on TMDB details have them. */
-export function useContinueWatching(mediaType?: LibraryItem['mediaType']): {
-  entries: ContinueWatchingEntry[];
-  settled: boolean;
-} {
-  const { library } = useCore();
-  const candidates = continueWatchingCandidates(library?.history, mediaType);
-  // A finished episode's card depends on what has aired since.
-  const showIds = finishedShowIds(candidates);
-  const shows = useQueries({ queries: showIds.map((id) => tmdbQueries.details('tv', id)) });
-  const detailsById = new Map(
-    shows.flatMap((query) => (query.data ? [[query.data.id, query.data] as const] : [])),
-  );
-  return {
-    entries: continueWatchingEntries(candidates, (id) => detailsById.get(id)),
-    settled: shows.every((query) => !query.isLoading),
-  };
-}
-
-export function ContinueWatching({
-  mediaType,
-  className = 'mt-8',
-  excludeKey,
-}: {
+export function ContinueWatching({ mediaType, className }: {
   mediaType?: LibraryItem['mediaType'];
   className?: string;
-  /** A card shown elsewhere on the page (the home hero) stays out of the
-   *  row; it is still warmed. */
-  excludeKey?: string;
 }) {
-  const { removeFromHistory, connection } = useCore();
-  const { entries: items } = useContinueWatching(mediaType);
+  const row = useContinueWatching(mediaType);
+  return <ContinueWatchingRow {...row} className={className} />;
+}
 
+export function ContinueWatchingRow({
+  entries: items, now, today, className = 'mt-8', schedule = false,
+}: {
+  entries: ContinueWatchingEntry[];
+  now: number;
+  today: string;
+  className?: string;
+  schedule?: boolean;
+}) {
+  const { updateContinueWatching, connection } = useCore();
   // Warm the first few play targets so "continue" starts at once: Core
   // fetches metadata, header and probe, then parks each torrent.
   const playable = items.filter((entry) => entry.kind !== 'waiting').slice(0, WARM_ITEMS);
@@ -146,45 +127,34 @@ export function ContinueWatching({
     // `playable` is rebuilt every render; the joined keys say when it changed.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [connection, warmKeys]);
-  const sectionRef = useRef<HTMLElement>(null);
   const gridRef = useRef<HTMLDivElement>(null);
   const cardRefs = useRef(new Map<string, HTMLDivElement>());
   const busy = useRef(false);
   const [removingKey, setRemovingKey] = useState<string | null>(null);
 
-  const shown = items.filter((entry) => entry.item.key !== excludeKey);
-  if (shown.length === 0) return null;
+  const [notice, setNotice] = useState<{ message: string; undo?: LibraryItem } | null>(null);
+  useEffect(() => {
+    if (!notice) return;
+    const timer = window.setTimeout(() => setNotice(null), 7000);
+    return () => window.clearTimeout(timer);
+  }, [notice]);
 
-  async function removeItem(key: string) {
+  async function changeVisibility(item: LibraryItem, visible: boolean) {
     if (busy.current) return;
     const grid = gridRef.current;
-    const card = cardRefs.current.get(key);
+    const card = cardRefs.current.get(item.key);
     busy.current = true;
-    setRemovingKey(key);
-
+    setRemovingKey(item.key);
     try {
-      if (grid && card && !prefersReducedMotion()) {
-        const section = sectionRef.current;
-        if (shown.length === 1 && section) {
-          await new Promise<void>((resolve) => {
-            gsap.to(section, {
-              autoAlpha: 0,
-              y: -10,
-              duration: 0.32,
-              ease: 'power2.in',
-              onComplete: resolve,
-            });
-          });
-        } else {
-          await animateRemoveFromGrid(grid, card);
-        }
+      if (!visible && grid && card && items.length > 1 && !prefersReducedMotion()) {
+        await animateRemoveFromGrid(grid, card);
       }
-      await removeFromHistory(key);
+      await updateContinueWatching(item.key, visible);
+      setNotice(visible ? null : { message: `${item.title} removed`, undo: item });
     } catch {
-      if (card) gsap.set(card, { clearProps: 'all', autoAlpha: 1, scale: 1 });
-      if (grid) {
-        gsap.set([...grid.children], { clearProps: 'transform' });
-      }
+      if (card) gsap.set(card, { clearProps: 'all' });
+      setNotice({ message: 'Could not update Continue Watching. Check your Core connection and version.',
+        undo: visible ? item : undefined });
     } finally {
       busy.current = false;
       setRemovingKey(null);
@@ -192,33 +162,59 @@ export function ContinueWatching({
   }
 
   return (
-    <section ref={sectionRef} className={className}>
-      <h2 className="text-2xl font-semibold">Continue Watching</h2>
-      <div ref={gridRef} className="relative isolate mt-4 grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
-        {shown.map((entry) => (
-          <ContinueWatchingCard
-            key={entry.item.key}
-            entry={entry}
-            removing={removingKey === entry.item.key}
-            cardRef={(element) => {
-              if (element) cardRefs.current.set(entry.item.key, element);
-              else cardRefs.current.delete(entry.item.key);
-            }}
-            onRemove={() => void removeItem(entry.item.key)}
-          />
-        ))}
-      </div>
-    </section>
+    <>
+      {notice ? (
+        <div role="status" className="fixed inset-x-4 bottom-6 z-50 mx-auto flex w-fit max-w-[90%] items-center gap-6 rounded-2xl border border-line bg-panel px-5 py-3 text-sm text-white shadow-xl">
+          <span>{notice.message}</span>
+          {notice.undo ? (
+            <button type="button" className="cursor-pointer font-semibold underline underline-offset-4"
+              disabled={!!removingKey} onClick={() => void changeVisibility(notice.undo!, true)}>Undo</button>
+          ) : null}
+        </div>
+      ) : null}
+      {items.length > 0 ? (
+        <section className={className}>
+          <div className="flex items-center justify-between gap-2">
+            <h2 className="text-xl font-semibold sm:text-2xl">Continue Watching</h2>
+            {schedule && items.some(({ item }) => item.mediaType === 'tv') ? (
+              <Link href="/library#schedule" className="flex items-center gap-2 text-sm font-medium text-muted transition-colors hover:text-white">
+                <IoCalendarOutline size={17} aria-hidden /> Schedule
+              </Link>
+            ) : null}
+          </div>
+          <div ref={gridRef} className="relative isolate mt-4 grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+            {items.map((entry) => (
+              <ContinueWatchingCard
+                key={entry.item.key}
+                entry={entry}
+                now={now}
+                today={today}
+                removing={removingKey === entry.item.key}
+                cardRef={(element) => {
+                  if (element) cardRefs.current.set(entry.item.key, element);
+                  else cardRefs.current.delete(entry.item.key);
+                }}
+                onRemove={() => void changeVisibility(entry.item, false)}
+              />
+            ))}
+          </div>
+        </section>
+      ) : null}
+    </>
   );
 }
 
 function ContinueWatchingCard({
   entry,
+  now,
+  today,
   onRemove,
   cardRef,
   removing,
 }: {
   entry: ContinueWatchingEntry;
+  now: number;
+  today: string;
   onRemove: () => void;
   cardRef: (element: HTMLDivElement | null) => void;
   removing: boolean;
@@ -229,15 +225,25 @@ function ContinueWatchingCard({
   const backdrop = backdropUrl(item.backdropPath, 'w780');
   const logo = logoUrl(item.logoPath, 'w300');
   const percent = Math.min(100, Math.round(entry.progress * 100));
-  const episode = entry.label;
+  const minutes = Math.max(1, Math.round((item.durationSeconds - item.positionSeconds) / 60));
+  const episode = [entry.label, entry.kind === 'resume' && `${minutes} min left`].filter(Boolean).join(' · ');
+  const release = entry.release;
+  const when = release && (release.date === dateOffset(today, 1) ? 'Tomorrow'
+    : parseCalendarDate(release.date)?.toLocaleDateString(undefined, { month: 'short', day: 'numeric' }));
+  const status = release && (release.date === today
+    ? releaseStatus(release, now)
+    : [when, release.time].filter(Boolean).join(' · '));
+  const badge = release && entry.kind === 'resume'
+    ? `E${release.first}${release.last > release.first ? `–${release.last}` : ''} · ${status}`
+    : status;
   const title = episode ? `${item.title} · ${episode}` : item.title;
   const action = entry.kind === 'resume' ? 'Continue' : entry.kind === 'next' ? 'Play' : 'Open';
 
   return (
-    <div ref={cardRef} className="group" aria-busy={removing}>
+    <div ref={cardRef} className="group relative" aria-busy={removing}>
       <Link
         href={entry.href}
-        aria-label={`${action} ${title}${entry.newEpisode ? ', new episode' : ''}`}
+        aria-label={`${action} ${title}${badge ? `, ${badge}` : entry.newEpisode ? ', new episode' : ''}`}
         className="relative block aspect-video cursor-pointer overflow-hidden rounded-xl bg-white/[0.06] shadow-[0_12px_30px_rgba(0,0,0,0.28)]"
       >
         {backdrop ? (
@@ -252,24 +258,17 @@ function ContinueWatchingCard({
           />
         ) : null}
         <div className="absolute inset-0 bg-linear-to-t from-black/80 via-black/20 to-transparent" />
-        {entry.newEpisode ? (
+        {badge ? (
+          <span className="absolute left-3 top-3 z-10 flex max-w-[calc(100%-4rem)] items-center gap-1.5 rounded-full bg-black/60 px-2.5 py-1 text-xs font-semibold text-white backdrop-blur-md">
+            {release?.ready ? <IoTicketOutline size={15} aria-hidden /> : <IoTimeOutline size={15} aria-hidden />}
+            {badge}
+          </span>
+        ) : entry.newEpisode ? (
           <span className="absolute left-3 top-3 z-10 flex items-center gap-1.5 rounded-full bg-black/60 px-2.5 py-1 text-xs font-semibold text-white backdrop-blur-md">
             <span aria-hidden className="size-1.5 rounded-full bg-white" />
             New episode
           </span>
         ) : null}
-        <button
-          type="button"
-          aria-label="Remove from Continue Watching"
-          disabled={removing}
-          onClick={(event) => {
-            event.preventDefault();
-            setConfirming(true);
-          }}
-          className="absolute right-3 top-3 z-10 flex h-8 w-8 cursor-pointer items-center justify-center rounded-full bg-black/60 text-white opacity-0 backdrop-blur-md transition-all duration-200 hover:bg-black/80 group-hover:opacity-100 disabled:cursor-wait"
-        >
-          <IoClose size={20} />
-        </button>
         <div className="absolute inset-x-0 bottom-0 p-4">
           {logo ? (
             <img
@@ -287,14 +286,25 @@ function ContinueWatchingCard({
           ) : null}
         </div>
       </Link>
-      <div className="mx-auto mt-3 h-1 w-[62%] overflow-hidden rounded-full bg-[#4f4f4f]">
-        <div className="h-full rounded-full bg-accent" style={{ width: `${percent}%` }} />
-      </div>
+      <button
+        type="button"
+        aria-label="Remove from Continue Watching"
+        disabled={removing}
+        onClick={() => setConfirming(true)}
+        className="absolute right-3 top-3 z-10 flex h-8 w-8 cursor-pointer items-center justify-center rounded-full bg-black/60 text-white backdrop-blur-md transition-all duration-200 hover:bg-black/80 focus-visible:ring-2 disabled:cursor-wait"
+      >
+        <IoClose size={20} />
+      </button>
+      {entry.kind === 'resume' ? (
+        <div className="mx-auto mt-3 h-1 w-[62%] overflow-hidden rounded-full bg-[#4f4f4f]">
+          <div className="h-full rounded-full bg-accent" style={{ width: `${percent}%` }} />
+        </div>
+      ) : null}
 
       {confirming ? (
         <ConfirmDialog
           title="Remove from Continue Watching?"
-          description={`Are you sure you want to remove ${item.title} from your continue watching list?`}
+          description={`${item.title} will leave this list. Your watch history and progress will stay saved.`}
           onCancel={() => setConfirming(false)}
           onConfirm={() => {
             setConfirming(false);

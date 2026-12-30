@@ -1,6 +1,6 @@
-export function HeroSkeleton() {
+export function HeroSkeleton({ home = false }: { home?: boolean }) {
   return (
-    <div className="relative h-[82dvh] overflow-hidden bg-panel">
+    <div className={`relative overflow-hidden bg-panel ${home ? 'h-[max(510px,64dvh)]' : 'h-[82dvh]'}`}>
       <div className="absolute inset-0 animate-pulse bg-linear-to-br from-white/[0.08] via-white/[0.03] to-transparent" />
       <div className="absolute inset-x-0 bottom-0 h-40 bg-linear-to-b from-transparent to-background" />
       <div className="absolute bottom-20 left-6 w-full max-w-[620px] space-y-5 sm:left-10">

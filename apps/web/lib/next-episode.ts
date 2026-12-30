@@ -24,11 +24,14 @@ export function resolveNextEpisode(
   seasonEpisodes: Episode[] | undefined,
   season: number,
   episode: number,
+  todaySuccessor?: boolean,
 ): EpisodeRef | null {
   const following = (seasonEpisodes ?? []).find(
     (entry) => entry.seasonNumber === season && entry.episodeNumber === episode + 1,
   );
-  if (following && !isUpcomingAirDate(following.airDate)) {
+  // A same-day release can be usable before the catalog rolls over.
+  // An explicit false also blocks a premature jump across time zones.
+  if (following && (todaySuccessor ?? !isUpcomingAirDate(following.airDate))) {
     return { season, episode: episode + 1 };
   }
   const nextSeason = (seasons ?? [])

@@ -97,3 +97,10 @@ test('a season with zero episodes is skipped', () => {
     episode: 1,
   });
 });
+
+test('a same-day successor requires a usable source and keeps episode order', () => {
+  const episodes = [episode(1, 6), episode(1, 7, '2999-01-01')];
+  assert.equal(resolveNextEpisode([season(1, 10)], episodes, 1, 6, false), null);
+  assert.deepEqual(resolveNextEpisode([season(1, 10)], episodes, 1, 6, true), { season: 1, episode: 7 });
+  assert.equal(resolveNextEpisode([season(1, 10)], episodes, 1, 7, true), null);
+});

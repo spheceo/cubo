@@ -5,7 +5,9 @@
  * with nothing left to air simply contribute no entries.
  */
 import type { Episode, LibraryItem, MediaDetails } from '@cubo/core';
-import { parseCalendarDate } from './air-date';
+import { addDays, dayKey, parseCalendarDate } from './air-date';
+import { releaseAt, type Times, type CoreClock } from './episode-releases';
+export { addDays, dayKey } from './air-date';
 
 export interface ScheduleEntry {
   key: string;
@@ -18,6 +20,7 @@ export interface ScheduleEntry {
   name: string;
   /** `YYYY-MM-DD`, local calendar day. */
   airDate: string;
+  time?: string;
   date: Date;
 }
 
@@ -37,19 +40,6 @@ export function startOfDay(date: Date): Date {
   return day;
 }
 
-export function addDays(date: Date, days: number): Date {
-  const next = new Date(date);
-  next.setDate(next.getDate() + days);
-  return next;
-}
-
-/** Local `YYYY-MM-DD` for a date. */
-export function dayKey(date: Date): string {
-  const month = String(date.getMonth() + 1).padStart(2, '0');
-  const day = String(date.getDate()).padStart(2, '0');
-  return `${date.getFullYear()}-${month}-${day}`;
-}
-
 /**
  * One entry per episode airing on or after `from`, sorted by day then show.
  * `episodes` is the season the show's next episode belongs to; when it is
@@ -58,41 +48,30 @@ export function dayKey(date: Date): string {
 export function scheduleEntries(
   shows: { details: MediaDetails; episodes: Episode[] | undefined }[],
   from: Date,
+  zone?: { clock: CoreClock; times: Times },
 ): ScheduleEntry[] {
   const floor = startOfDay(from).getTime();
   const entries: ScheduleEntry[] = [];
   for (const { details, episodes } of shows) {
     const next = details.nextEpisode;
     if (!next) continue;
-    const candidates =
-      episodes && episodes.length > 0
-        ? episodes.map((entry) => ({
-            season: entry.seasonNumber,
-            episode: entry.episodeNumber,
-            name: entry.name,
-            airDate: entry.airDate,
-          }))
-        : [
-            {
-              season: next.seasonNumber,
-              episode: next.episodeNumber,
-              name: next.name,
-              airDate: next.airDate,
-            },
-          ];
+    const candidates = episodes?.length ? episodes : [next];
     for (const candidate of candidates) {
-      const date = parseCalendarDate(candidate.airDate);
+      const at = zone && releaseAt(details.imdbId, candidate, zone.times);
+      const day = zone && at != null ? zone.clock.day(at) : candidate.airDate;
+      const date = parseCalendarDate(day);
       if (!date || date.getTime() < floor) continue;
       entries.push({
-        key: `${details.id}:${candidate.season}:${candidate.episode}`,
+        key: `${details.id}:${candidate.seasonNumber}:${candidate.episodeNumber}`,
         showId: details.id,
         title: details.title,
         backdropPath: details.backdropPath,
         posterPath: details.posterPath,
-        season: candidate.season,
-        episode: candidate.episode,
+        season: candidate.seasonNumber,
+        episode: candidate.episodeNumber,
         name: candidate.name,
         airDate: dayKey(date),
+        time: zone && at != null ? zone.clock.time(at) : undefined,
         date,
       });
     }

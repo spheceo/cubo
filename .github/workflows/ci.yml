@@ -29,6 +29,8 @@ jobs:
         run: bun run --filter '*' build
       - name: Test cache controls in Chrome
         run: node scripts/test-cache-ui.mjs
+      - name: Test Home and Continue Watching in Chrome
+        run: node scripts/test-home-ui.mjs
 
   core:
     runs-on: ubuntu-latest

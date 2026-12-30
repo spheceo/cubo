@@ -49,6 +49,10 @@ lists recipes. `just dev` starts Cubo Core (`cargo run -p cubo-cli -- serve
 - `just test-cache-ui` builds the web app and checks the cache controls in
   Chrome at desktop and phone sizes. Set `CHROME_BIN` to use a local Chromium
   executable. The test intercepts all requests and runs without a live Core.
+- `just test-home-ui` exercises the release banner, time zones, drawer,
+  source readiness, Undo, a failed hide and slow catalogue responses
+  in Chrome on phone and desktop layouts. It also uses `CHROME_BIN`
+  and intercepts all requests.
 - `just test-playback-ui` builds the app, generates 1080p fixtures with
   ffmpeg and plays them in Chrome against a new loopback Core. It needs
   H.264 playback, an ffmpeg build with libx264, and about 2 GiB free
@@ -69,6 +73,10 @@ lists recipes. `just dev` starts Cubo Core (`cargo run -p cubo-cli -- serve
     the only peer for 232 seconds after 82 seconds of playback. The
     default outage is 140 seconds. The test continues for at least a
     minute after the peer is available again.
+  - `just test-playback-ui today` uses two episodes released on the
+    current day. It checks a cold resume two seconds before a segment
+    boundary at 5000 KiB/s, auto-advance, playback through the start of
+    the second episode and cleanup after closing.
   - `just test-playback-ui handoff` resumes a slow two-episode pack
     about six minutes before the end. It checks that Core defers and
     then accepts a next-episode warm-up, the player advances automatically,

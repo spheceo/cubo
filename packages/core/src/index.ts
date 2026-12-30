@@ -9,6 +9,7 @@ export interface MediaSummary {
   backdropPath: string | null;
   releaseDate: string;
   voteAverage: number;
+  voteCount?: number;
   /** TMDB genre ids. Absent when the provider can't supply them. */
   genreIds?: number[];
   /** TMDB's popularity score, for ordering lists merged from several
@@ -47,6 +48,7 @@ export interface MediaDetails extends MediaSummary {
   imdbId: string | null;
   /** ISO 639-1 language of the title's original audio. */
   originalLanguage: string | null;
+  originCountry?: string;
   /** Transparent title treatment (logo) from TMDB, when one exists. */
   logoPath: string | null;
   genres: string[];
@@ -150,6 +152,7 @@ export interface CacheEntry {
 export interface CoreLibrarySnapshot {
   version: number;
   history: LibraryItem[];
+  hiddenContinueWatching?: string[];
   watchLater: WatchLaterItem[];
   analytics: WatchAnalytics;
   cache: CachePreferences;
@@ -326,6 +329,7 @@ export type TmdbListItemRaw = {
   release_date?: string;
   first_air_date?: string;
   vote_average?: number;
+  vote_count?: number;
   popularity?: number;
   genre_ids?: number[];
 };
@@ -333,8 +337,9 @@ export type TmdbListItemRaw = {
 export type TmdbDetailsRaw = TmdbListItemRaw & {
   imdb_id?: string | null;
   original_language?: string | null;
+  origin_country?: string[];
   external_ids?: { imdb_id?: string | null };
-  genres?: { name: string }[];
+  genres?: { id?: number; name: string }[];
   runtime?: number | null;
   episode_run_time?: number[];
   number_of_seasons?: number | null;
@@ -582,6 +587,9 @@ function cinemetaDetails(
         backdrop_path: meta.background ?? null,
         release_date: firstYear(meta.releaseInfo),
         vote_average: Number(meta.imdbRating) || 0,
+        genre_ids: (meta.genres ?? [])
+          .map((name) => genresFor(mediaType).find((genre) => genre.name === name)?.id)
+          .filter((id): id is number => id != null),
       },
       mediaType,
     ),
@@ -626,6 +634,7 @@ export function normalizeSummary(item: TmdbListItemRaw, mediaType: MediaType): M
     backdropPath: item.backdrop_path ?? null,
     releaseDate: item.release_date ?? item.first_air_date ?? '',
     voteAverage: item.vote_average ?? 0,
+    voteCount: item.vote_count,
     genreIds: item.genre_ids,
     popularity: item.popularity,
   };
@@ -636,8 +645,10 @@ export function normalizeDetails(item: TmdbDetailsRaw, mediaType: MediaType): Me
     ...normalizeSummary(item, mediaType),
     imdbId: item.external_ids?.imdb_id ?? item.imdb_id ?? null,
     originalLanguage: item.original_language ?? null,
+    originCountry: item.origin_country?.[0],
     logoPath: pickLogo(item.images?.logos ?? []),
     genres: (item.genres ?? []).map((genre) => genre.name),
+    genreIds: item.genre_ids ?? item.genres?.flatMap(({ id }) => id == null ? [] : [id]),
     runtime: item.runtime ?? item.episode_run_time?.[0] ?? null,
     numberOfSeasons: item.number_of_seasons ?? null,
     seasons: (item.seasons ?? [])
@@ -649,24 +660,15 @@ export function normalizeDetails(item: TmdbDetailsRaw, mediaType: MediaType): Me
         airDate: season.air_date ?? '',
         posterPath: season.poster_path ?? null,
       })),
-    nextEpisode: upcomingFromTmdb(item.next_episode_to_air),
-    lastEpisode: airedFromTmdb(item.last_episode_to_air),
+    // Keep the provider's calendar dates. The browser may already be a
+    // day ahead of Core, or a late broadcast may land on the following day.
+    nextEpisode: episodeFromTmdb(item.next_episode_to_air),
+    lastEpisode: episodeFromTmdb(item.last_episode_to_air),
     status: item.status ?? null,
   };
 }
 
-function upcomingFromTmdb(episode: TmdbEpisodeRaw | null | undefined): UpcomingEpisode | null {
-  if (!episode?.air_date || (episode.season_number ?? 0) < 1) return null;
-  if (!isUpcomingDate(episode.air_date)) return null;
-  return {
-    seasonNumber: episode.season_number ?? 0,
-    episodeNumber: episode.episode_number ?? 0,
-    name: episode.name ?? '',
-    airDate: episode.air_date,
-  };
-}
-
-function airedFromTmdb(episode: TmdbEpisodeRaw | null | undefined): UpcomingEpisode | null {
+function episodeFromTmdb(episode: TmdbEpisodeRaw | null | undefined): UpcomingEpisode | null {
   if (!episode?.air_date || (episode.season_number ?? 0) < 1) return null;
   return {
     seasonNumber: episode.season_number ?? 0,
@@ -937,12 +939,13 @@ export function createClient(config?: CuboClientConfig): CuboClient {
           .sort((a, b) => a.name.localeCompare(b.name));
       },
       async related(mediaType: MediaType, id: number) {
-        const [recommendations, similar] = await Promise.all([
+        const lists = await Promise.allSettled([
           request<TmdbListResponse>(`/api/tmdb/${mediaType}/${id}/recommendations`),
           request<TmdbListResponse>(`/api/tmdb/${mediaType}/${id}/similar`),
         ]);
+        if (lists[0].status === 'rejected' && lists[1].status === 'rejected') throw lists[0].reason;
         const seen = new Set<number>();
-        return [...(recommendations.results ?? []), ...(similar.results ?? [])]
+        return lists.flatMap((list) => list.status === 'fulfilled' ? list.value.results ?? [] : [])
           .filter((item) => (item.poster_path || item.backdrop_path) && item.id !== id)
           .map((item) => normalizeSummary(item, mediaType))
           .filter((item) => (seen.has(item.id) ? false : (seen.add(item.id), true)));

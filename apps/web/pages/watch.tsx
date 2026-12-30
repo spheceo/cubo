@@ -4,6 +4,7 @@ import { useRef } from 'react';
 import { useParams, useSearchParams } from 'react-router';
 import { CatalogError } from '@/components/catalog-error';
 import { playerModule } from '@/lib/preload-player';
+import { useTodaySuccessor } from '@/lib/use-ready-episodes';
 import { tmdbQueries } from '@/lib/queries';
 import { useDocumentTitle } from '@/lib/use-document-title';
 import { NotFoundPage } from './not-found';
@@ -39,6 +40,8 @@ export function WatchPage() {
     enabled:
       valid && mediaType === 'tv' && (searchParams.has('season') || details.data != null),
   });
+
+  const todaySuccessor = useTodaySuccessor(details.data, season.data, resolvedSeason, resolvedEpisode);
 
   useDocumentTitle(details.data ? `Watch ${details.data.title}` : 'Watch');
 
@@ -76,6 +79,7 @@ export function WatchPage() {
         season={resolvedSeason}
         episode={resolvedEpisode}
         seasons={details.data.seasons}
+        todaySuccessor={todaySuccessor}
       />
     </div>
   );

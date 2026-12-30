@@ -29,6 +29,7 @@ const scenarios = {
   slowdown: [pack],
   paced: [pack],
   handoff: [pack],
+  today: [pack],
   full: [pack],
   season: [pack],
 };
@@ -41,7 +42,7 @@ const seasonLimits = [
 const profile = process.argv[2] ?? 'all';
 assert(profile === 'all' || Object.hasOwn(scenarios, profile), 'Unknown playback profile');
 const long = ['full', 'season'];
-const cases = profile === 'all' ? Object.keys(scenarios).filter((s) => !long.includes(s) && s !== 'handoff') : [profile];
+const cases = profile === 'all' ? Object.keys(scenarios).filter((s) => !long.includes(s) && !['handoff', 'today'].includes(s)) : [profile];
 const duration = long.includes(profile) ? 2650 : Number(process.env.CUBO_LAB_SECONDS ?? 640);
 assert(duration >= 640 && duration <= 7200 && duration % 10 === 0);
 const outageSeconds = Number(process.env.CUBO_LAB_OUTAGE_SECONDS ?? 140);
@@ -105,11 +106,15 @@ async function run(browser, binary, scenario) {
   const files = scenarios[scenario];
   const [primary] = files;
   const season = scenario === 'season';
-  const handoff = scenario === 'handoff' || season;
-  const start = ['stale', 'resume', 'paced', 'handoff'].includes(scenario) ? duration - 362.024
+  const today = scenario === 'today';
+  const handoff = today || scenario === 'handoff' || season;
+  const episodeDate = today ? new Intl.DateTimeFormat('sv-SE', { dateStyle: 'short' }).format() : '2020-01-01';
+  // At 557.976s only 2s of the first verified piece are playable.
+  const start = today ? duration - 82.024
+    : ['stale', 'resume', 'paced', 'handoff'].includes(scenario) ? duration - 362.024
     : ['outage', 'slowdown'].includes(scenario) ? Math.min(500, duration - 400) : 0;
   const seconds = { stale: 15, resume: 45, recovered: 60, fallback: 155, outage: Math.max(330, 145 + outageSeconds),
-    slowdown: 330, paced: 110, handoff: 475, full: duration + 15, season: 2 * duration + 30 }[scenario];
+    slowdown: 330, paced: 110, handoff: 475, today: 190, full: duration + 15, season: 2 * duration + 30 }[scenario];
   const dir = mkdtempSync(join(root, scenario + '-'));
   const seed = mkdtempSync(join(dir, 'seed-'));
   if (handoff) {
@@ -148,6 +153,7 @@ async function run(browser, binary, scenario) {
     }
     // A 16 MiB piece needs 25 seconds. The first one only covers a
     // fraction of that at the resume position in the default fixture.
+    if (today) return 5000;
     if (scenario === 'paced' || handoff) return 655;
     if (scenario === 'outage' && age() > 82 && age() < 82 + outageSeconds) return 0;
     const fade = scenario === 'full' ? 1670 : 80;
@@ -282,7 +288,7 @@ async function run(browser, binary, scenario) {
       } });
       if (p.startsWith('/api/tmdb/tv/123456/season/')) return route.fulfill({ json: {
         episodes: (handoff ? [2, 3] : [2]).map((number) => ({
-          episode_number: number, season_number: 1, name: 'Test ' + number, air_date: '2020-01-01',
+          episode_number: number, season_number: 1, name: 'Test ' + number, air_date: episodeDate,
         })),
       } });
       if (p.startsWith('/api/torrentio/')) {
@@ -350,7 +356,7 @@ async function run(browser, binary, scenario) {
     assert(peak > 0 && peak < 1024 * mib, 'Downloads escaped the test budget');
     if (handoff) {
       assert(prefetch.includes(202), 'Next episode was never warmed');
-      if (!season) assert(prefetch.includes(204), 'Expected a deferred warm-up on the slow link');
+      if (!season && !today) assert(prefetch.includes(204), 'Expected a deferred warm-up on the slow link');
       assert(transitionSeconds < 8 && (lastPosition >= 90 || ended), 'Next episode did not play smoothly through the recap');
     } else {
       assert(lastPosition - start >= seconds - 8 || ended, 'Playback did not advance');

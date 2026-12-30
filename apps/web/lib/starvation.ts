@@ -40,7 +40,7 @@ function estimatedPieceMs({ torrent }: StartupStatus): number {
 
 /** Per candidate. A temporary slowdown during the first transfer is
  *  evidence that the next piece can take longer than the average too. */
-export function createStartupGate() {
+export function createStartupGate(resuming = false) {
   let plannedAt: number | undefined;
   let playableAt: number | undefined;
   let sawTransfer = false;
@@ -54,7 +54,7 @@ export function createStartupGate() {
       if (pieceMs >= 8_000 && pieceMs <= STARVED_HARD_SWITCH_MS) sawTransfer = true;
       if (sawTransfer && waitingMs >= 4_000 && pieceMs > STARVED_HARD_SWITCH_MS) uneven = true;
     }
-    if (needsStartupBuffer(status, waitingMs, now - (playableAt ?? now), uneven)) return 'wait';
+    if (needsStartupBuffer(status, waitingMs, now - (playableAt ?? now), uneven, resuming)) return 'wait';
     if (discoveryDone && !competing) return 'play';
     return raceReadiness(status, waitingMs, competing);
   };
@@ -64,7 +64,9 @@ export function createStartupGate() {
  *  point, with the next piece still a full transfer away. Let the
  *  converter get a head start. Count time it has already spent getting
  *  that next piece, and release as soon as the gap is covered. */
-export function needsStartupBuffer(status: StartupStatus, waitingMs: number, playableMs: number, uneven = false): boolean {
+export function needsStartupBuffer(
+  status: StartupStatus, waitingMs: number, playableMs: number, uneven = false, resuming = false,
+): boolean {
   const { torrent, remux } = status;
   const lead = remux?.readyAheadSeconds;
   if (status.mode !== 'hls' || lead == null || remux?.starvedSeconds == null
@@ -77,7 +79,11 @@ export function needsStartupBuffer(status: StartupStatus, waitingMs: number, pla
     // Once a piece actually arrived, a momentary dip in throughput
     // must not disable the margin while waiting for the second piece.
     if (newBytes > 0) return waitingMs < STARVED_HARD_SWITCH_MS + STARVED_SWITCH_MS;
-    if (rateMs < 8_000) return false;
+    if (rateMs < 8_000) {
+      // On a resume, even a fast transfer can uncover just the tail of
+      // a segment. Wait to measure that tail before handing off to HLS.
+      return resuming && initial != null && rateMs >= 2_000 && waitingMs < 2 * rateMs + 500;
+    }
     // The transfer can go idle between a slow probe and the first read.
     if (!uneven && rateMs > STARVED_HARD_SWITCH_MS) {
       return (status.timeline?.readyMs ?? 0) >= 4_000 && waitingMs < STARVED_SWITCH_MS;
@@ -86,12 +92,18 @@ export function needsStartupBuffer(status: StartupStatus, waitingMs: number, pla
   }
   // A cached start can already have more pieces ready for conversion.
   const firstMs = waitingMs - playableMs;
-  if (firstMs < 4_000) return false;
   // Prefer actual verification time over a burst or a temporary gap.
   // With no useful measurement, start the playable media immediately.
   const pieces = Math.ceil(newBytes / torrent.pieceBytes);
   const observedMs = pieces > 0 ? firstMs / pieces : 0;
   const pieceMs = Math.max(observedMs, rateMs <= STARVED_HARD_SWITCH_MS ? rateMs : 0);
+  // A cold 16 MiB transfer at 5 MiB/s can leave only 2 s playable.
+  // Cover the missing fraction plus a small conversion margin. A cached
+  // resume or sufficient ready media still plays immediately.
+  if (resuming && newBytes > 0 && firstMs >= 1_000 && pieceMs >= 2_000 && pieceMs < 8_000) {
+    return lead * 1_000 + playableMs < pieceMs + 750;
+  }
+  if (firstMs < 4_000) return false;
   // On an uneven connection allow half a piece interval for a slowdown.
   // The same 30 s cap applies, and a new segment can end the wait early.
   const targetMs = (uneven ? 1.5 : 1) * pieceMs + 3_000;

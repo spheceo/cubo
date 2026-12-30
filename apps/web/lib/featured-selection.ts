@@ -134,9 +134,10 @@ export function nextFeatured(
   candidates: MediaSummary[],
   scope = 'home',
   now = Date.now(),
+  today?: string,
 ): MediaSummary | null {
   const store = readStore();
-  const resolved = resolveFeatured(candidates, store.history, store.holds[scope] ?? null, now);
+  const resolved = resolveFeatured(candidates, store.history, store.holds[scope] ?? null, now, undefined, today);
   if (resolved.hold) store.holds[scope] = resolved.hold;
   else delete store.holds[scope];
   store.history = resolved.history;

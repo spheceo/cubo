@@ -1,6 +1,10 @@
 import { backdropUrl, posterUrl, titleHref, type LibraryItem } from '@cubo/core';
 import { useQueries } from '@tanstack/react-query';
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { useLocation } from 'react-router';
+import { useCore } from './core-provider';
+import { useBroadcastTimes, useReleaseClock } from '@/lib/use-release-clock';
+import { parseCalendarDate } from '@/lib/air-date';
 import { IoChevronBack, IoChevronForward } from 'react-icons/io5';
 import { Dropdown } from '@/components/dropdown';
 import { Link } from '@/components/link';
@@ -11,7 +15,6 @@ import {
   entriesByDay,
   monthGrid,
   scheduleEntries,
-  startOfDay,
   watchingShowIds,
   type ScheduleEntry,
 } from '@/lib/schedule';
@@ -84,7 +87,9 @@ export function ReleaseSchedule({ history }: { history: LibraryItem[] }) {
       .map((entry) => tmdbQueries.season(entry.id, entry.season)),
   });
 
-  const today = startOfDay(new Date());
+  const { connection } = useCore();
+  const { today: todayKey, clock } = useReleaseClock(connection?.timeZone);
+  const today = parseCalendarDate(todayKey)!;
   const loading = details.some((query) => query.isPending);
   // Seasons were requested in the same order as the shows that have a
   // next episode, so walk both together.
@@ -95,7 +100,8 @@ export function ReleaseSchedule({ history }: { history: LibraryItem[] }) {
     seasonIndex += 1;
     return [{ details: data, episodes }];
   });
-  const entries = scheduleEntries(shows, today);
+  const { times } = useBroadcastTimes(shows.map(({ details }) => details), todayKey);
+  const entries = scheduleEntries(shows, today, { times, clock });
   const byDay = entriesByDay(entries);
 
   const [view, setView] = useState<View>(() => loadView());
@@ -104,10 +110,16 @@ export function ReleaseSchedule({ history }: { history: LibraryItem[] }) {
     saveView(next);
   };
 
+  const section = useRef<HTMLElement>(null);
+  const { hash } = useLocation();
+  useEffect(() => {
+    if (hash === '#schedule') section.current?.scrollIntoView({ block: 'start' });
+  }, [hash]);
+
   if (showIds.length === 0) return null;
 
   return (
-    <section>
+    <section id="schedule" ref={section} className="scroll-mt-24">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h2 className="text-2xl font-semibold">Schedule</h2>
@@ -236,6 +248,7 @@ function WeekView({ byDay, today }: { byDay: Map<string, ScheduleEntry[]>; today
                       </div>
                     </div>
                     <p className="mt-2 truncate text-sm font-medium">{entry.title}</p>
+                    {entry.time ? <p className="text-xs text-faint">{entry.time}</p> : null}
                   </Link>
                 ))}
               </div>
@@ -307,7 +320,7 @@ function MonthView({ byDay, today }: { byDay: Map<string, ScheduleEntry[]>; toda
                         href={titleHref({ id: entry.showId, mediaType: 'tv' })}
                         className="block truncate rounded-md bg-control px-2 py-1 text-xs text-white transition-colors hover:bg-control-hover"
                       >
-                        {entry.title}
+                        {entry.time ? `${entry.time} · ` : ''}{entry.title}
                         <span className="ml-1 text-faint">E{entry.episode}</span>
                       </Link>
                     ))}
@@ -387,6 +400,7 @@ function EntryRow({ entry }: { entry: ScheduleEntry }) {
           <p className="truncate text-sm font-medium transition-colors group-hover:text-muted">{entry.title}</p>
           <p className="truncate text-xs text-faint">
             {episodeCode(entry)}
+            {entry.time ? ` · ${entry.time}` : ''}
             {entry.name && !/^episode \d+$/i.test(entry.name) ? ` · ${entry.name}` : ''}
           </p>
         </div>

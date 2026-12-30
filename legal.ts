@@ -33,6 +33,8 @@ You are responsible for the sources you connect to Core and for using Cubo in ac
 
 Catalog metadata may be provided by The Movie Database (TMDB). This product uses the TMDB API but is not endorsed or certified by TMDB. Artwork and titles belong to their respective owners.
 
+Broadcast times come from [TVmaze](https://www.tvmaze.com/api) under [CC BY-SA](https://creativecommons.org/licenses/by-sa/4.0/). Cubo matches the schedule to episodes and converts times to the Core machine’s time zone.
+
 ## License
 
 The code is released under the [MIT License](https://github.com/spheceo/cubo/blob/main/LICENSE). It is provided "as is", without warranty of any kind.

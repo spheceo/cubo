@@ -62,3 +62,16 @@ export function formatNextEpisodeLabel(episode: {
   const episodeLabel = `E${episode.episodeNumber} ${when}`;
   return episode.seasonNumber > 1 ? `S${episode.seasonNumber} ${episodeLabel}` : episodeLabel;
 }
+
+export function addDays(date: Date, days: number): Date {
+  const next = new Date(date);
+  next.setDate(next.getDate() + days);
+  return next;
+}
+
+/** Local `YYYY-MM-DD` for a date. */
+export function dayKey(date: Date): string {
+  const month = String(date.getMonth() + 1).padStart(2, '0');
+  const day = String(date.getDate()).padStart(2, '0');
+  return `${date.getFullYear()}-${month}-${day}`;
+}

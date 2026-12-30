@@ -5,7 +5,6 @@ import {
   continueWatchingCandidates,
   continueWatchingEntries,
   historyForEpisode,
-  heroEntry,
   latestHistoryForTitle,
   watchHistoryItems,
 } from './library';
@@ -264,28 +263,15 @@ test('a finished show waits for its details before it gets a card', () => {
   assert.deepEqual(entriesFor([finishedEpisode(1, 1, 3, daysAgoMs(1))], []), []);
 });
 
-test('the Home hero takes the highest card in Continue Watching, however briefly watched', () => {
-  const movie = item({
-    key: 'movie:3',
-    mediaType: 'movie',
-    mediaId: 3,
-    season: null,
-    episode: null,
-    lastWatchedAt: 30,
-  });
-  const fresh = item({ key: 'tv:7:1:1', mediaId: 7, lastWatchedAt: 20, positionSeconds: 60, progress: 0.02 });
-  const older = item({ key: 'tv:8:1:4', mediaId: 8, episode: 4, lastWatchedAt: 10 });
-  assert.equal(heroEntry(entriesFor([movie, fresh, older], []))?.item.key, 'movie:3');
-  assert.equal(heroEntry(entriesFor([fresh, older, { ...movie, lastWatchedAt: 5 }], []))?.item.key, 'tv:7:1:1');
-});
-
-test('a caught-up show gives the Home hero to the next show', () => {
-  const caughtUp = finishedEpisode(1, 1, 8, daysAgoMs(1));
-  const next = item({ key: 'tv:2:1:3', mediaId: 2, episode: 3, lastWatchedAt: daysAgoMs(2) });
-  const entries = entriesFor(
-    [caughtUp, next],
-    [details({ id: 1, status: 'Returning Series', lastEpisode: { seasonNumber: 1, episodeNumber: 8, name: '', airDate: dayOffset(-3) } })],
-  );
-  assert.equal(entries[0]?.kind, 'waiting');
-  assert.equal(heroEntry(entries)?.item.key, 'tv:2:1:3');
+test('hiding a series keeps all progress and does not hide a movie with the same id', () => {
+  const history = [
+    item({ key: 'tv:7:1:1', mediaId: 7, lastWatchedAt: 20 }),
+    item({ key: 'tv:7:1:2', mediaId: 7, episode: 2, lastWatchedAt: 22 }),
+    item({ key: 'movie:7:-:-', mediaId: 7, mediaType: 'movie', lastWatchedAt: 10 }),
+  ];
+  assert.deepEqual(continueWatchingCandidates(history, undefined, ['tv:7']), [history[2]]);
+  assert.deepEqual(continueWatchingCandidates(history, 'tv', ['tv:7']), []);
+  assert.deepEqual(continueWatchingCandidates(history, 'tv', []), [history[1]]);
+  assert.deepEqual(watchHistoryItems(history), [history[1], history[2]]);
+  assert.equal(historyForEpisode(history, 7, 1, 1), history[0]);
 });

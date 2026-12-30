@@ -7,6 +7,7 @@ import {
   type WatchLaterItem,
 } from '@cubo/core';
 import { formatAirsLabel, parseCalendarDate } from './air-date';
+import type { EpisodeRelease } from './episode-releases';
 
 export function playbackKey(
   mediaType: MediaType,
@@ -102,14 +103,16 @@ export const CONTINUE_WATCHING_LIMIT = 8;
 export function continueWatchingCandidates(
   history: LibraryItem[] | undefined,
   mediaType?: MediaType,
+  hidden?: readonly string[],
 ): LibraryItem[] {
+  const excluded = new Set(hidden);
   // A brief open must not replace a meaningful resume for the same title.
   // Completion is checked only after grouping so a completed current episode
   // still suppresses older abandoned episodes.
   return latestItemsByTitle(
     (history ?? []).filter((item) => item.positionSeconds >= CONTINUE_WATCHING_MIN_SECONDS),
     mediaType,
-  ).filter((item) => item.durationSeconds > 0);
+  ).filter((item) => item.durationSeconds > 0 && !excluded.has(`${item.mediaType}:${item.mediaId}`));
 }
 
 /** Show ids whose card depends on TMDB details: the episode touched last is
@@ -121,7 +124,7 @@ export function finishedShowIds(candidates: LibraryItem[]): number[] {
 }
 
 export interface ContinueWatchingEntry {
-  /** History row the card comes from (removal clears the whole title). */
+  /** History row the card comes from (removal hides the whole title). */
   item: LibraryItem;
   /** `resume`: an unfinished title. `next`: the episode after a finished
    *  one has aired. `waiting`: caught up on a show that is still airing. */
@@ -133,6 +136,7 @@ export interface ContinueWatchingEntry {
   progress: number;
   /** An episode past the finished one aired after the viewer finished it. */
   newEpisode: boolean;
+  release?: EpisodeRelease;
   /** Line under the logo: "S1 E4", or "S1 E8 · Airs Thu, Oct 22". */
   label: string | null;
 }
@@ -203,6 +207,7 @@ function airedSince(
 export function continueWatchingEntries(
   candidates: LibraryItem[],
   detailsFor: (showId: number) => MediaDetails | undefined,
+  limit = CONTINUE_WATCHING_LIMIT,
 ): ContinueWatchingEntry[] {
   const entries: ContinueWatchingEntry[] = [];
   for (const item of candidates) {
@@ -238,13 +243,16 @@ export function continueWatchingEntries(
       continue;
     }
     if (!stillAiring(details)) continue;
-    const next = details.nextEpisode;
+    // A just-watched episode may still be listed as upcoming. In a
+    // same-day batch the season can identify the next one sooner.
+    const next = details.nextEpisode && compareEpisodes(details.nextEpisode, finished) > 0
+      ? details.nextEpisode : null;
     const when = next ? formatAirsLabel(next.airDate) : null;
     entries.push({
       item,
       kind: 'waiting',
-      season: next?.seasonNumber ?? null,
-      episode: next?.episodeNumber ?? null,
+      season: next?.seasonNumber ?? following?.seasonNumber ?? null,
+      episode: next?.episodeNumber ?? following?.episodeNumber ?? null,
       href: item.detailHref,
       progress: 0,
       newEpisode: false,
@@ -256,20 +264,7 @@ export function continueWatchingEntries(
   // Stable: recency order holds within each group.
   return entries
     .sort((a, b) => Number(b.newEpisode) - Number(a.newEpisode))
-    .slice(0, CONTINUE_WATCHING_LIMIT);
-}
-
-/** What Home's hero plays: the highest card in Continue Watching with
- *  something to play (the row's order, so a new episode leads, then the
- *  title watched last), a movie part-watched or a show's episode. A
- *  caught-up show waiting on its next episode gives way to the next card.
- *  Any card in the row qualifies: the row already skips accidental opens. */
-export function heroEntry(entries: ContinueWatchingEntry[]): ContinueWatchingEntry | undefined {
-  return entries.find(
-    (entry) =>
-      entry.kind !== 'waiting' &&
-      (entry.item.mediaType === 'movie' || (entry.season != null && entry.episode != null)),
-  );
+    .slice(0, limit);
 }
 
 export function watchHistoryItems(

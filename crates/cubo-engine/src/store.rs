@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -6,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
 const DEFAULT_CACHE_BYTES: u64 = 1024 * 1024 * 1024;
-const MAX_HISTORY_ITEMS: usize = 500;
+
 /// Playback progress ticks arrive every few seconds; the state file is
 /// rewritten at most this often, with a trailing flush for the final tick.
 const PERSIST_MIN_INTERVAL_MS: u64 = 3_000;
@@ -128,6 +129,10 @@ pub struct CoreData {
     pub version: u32,
     #[serde(default)]
     pub history: Vec<LibraryItem>,
+    /// Type + TMDB id, never an episode key. Hiding a card is independent
+    /// of watch progress, the schedule, and the recommendation history.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub hidden_continue_watching: BTreeSet<String>,
     #[serde(default)]
     pub watch_later: Vec<WatchLaterItem>,
     #[serde(default)]
@@ -145,6 +150,7 @@ impl Default for CoreData {
         Self {
             version: state_version(),
             history: Vec::new(),
+            hidden_continue_watching: BTreeSet::new(),
             watch_later: Vec::new(),
             analytics: WatchAnalytics::default(),
             cache: CachePreferences::default(),
@@ -300,6 +306,12 @@ impl CoreStore {
         let completed =
             progress >= 0.98 && update.duration_seconds - update.position_seconds <= 60.0;
         let last_watched_at = held_back_recency(&data.history, &update).unwrap_or(now);
+        // A new playback session brings a hidden card back. Late progress
+        // ticks from an already-open player must not undo a dismissal.
+        if update.session_started {
+            data.hidden_continue_watching
+                .remove(&format!("{}:{}", update.media_type, update.media_id));
+        }
 
         let item = LibraryItem {
             key: update.key.clone(),
@@ -336,7 +348,6 @@ impl CoreStore {
         }
         data.history
             .sort_by_key(|entry| std::cmp::Reverse(entry.last_watched_at));
-        data.history.truncate(MAX_HISTORY_ITEMS);
 
         data.analytics.total_watch_seconds += update.watched_delta_seconds.clamp(0.0, 120.0);
         if update.session_started {
@@ -354,23 +365,31 @@ impl CoreStore {
         self.persist_throttled().await
     }
 
-    pub async fn remove_history_item(&self, key: &str) -> Result<CoreData, String> {
+    pub async fn set_continue_watching(&self, key: &str, visible: bool) -> Result<CoreData, String> {
         let _writer = self.persist_lock.lock().await;
         let mut data = self.data.lock().await;
         let title = data
             .history
             .iter()
             .find(|item| item.key == key)
-            .map(|item| (item.media_type.clone(), item.media_id));
-        match title {
-            Some((media_type, media_id)) => {
-                data.history
-                    .retain(|item| item.media_type != media_type || item.media_id != media_id);
-            }
-            None => data.history.retain(|item| item.key != key),
+            .map(|item| format!("{}:{}", item.media_type, item.media_id));
+        let Some(title) = title else {
+            return Ok(data.clone());
+        };
+        // Keep a failed save invisible to subsequent library reads. This
+        // infrequent change commits just the flags after the rename.
+        let mut snapshot = data.clone();
+        let changed = if visible {
+            snapshot.hidden_continue_watching.remove(&title)
+        } else {
+            snapshot.hidden_continue_watching.insert(title)
+        };
+        if changed {
+            let bytes = serde_json::to_vec(&snapshot)
+                .map_err(|error| format!("could not encode Cubo state: {error}"))?;
+            self.write_state(bytes).await?;
+            data.hidden_continue_watching.clone_from(&snapshot.hidden_continue_watching);
         }
-        let snapshot = data.clone();
-        self.persist_locked(data).await?;
         Ok(snapshot)
     }
 
@@ -566,6 +585,10 @@ impl CoreStore {
         // Callers hold persist_lock through the rename, but readers need not
         // wait for disk I/O once the state has been serialized.
         drop(data);
+        self.write_state(bytes).await
+    }
+
+    async fn write_state(&self, bytes: Vec<u8>) -> Result<(), String> {
         let temporary = self.path.with_extension("json.tmp");
         tokio::fs::write(&temporary, bytes)
             .await
@@ -712,6 +735,74 @@ mod tests {
             .filter(|entry| entry.media_id == 7)
             .max_by_key(|entry| entry.last_watched_at)
             .and_then(|entry| entry.episode)
+    }
+
+    #[tokio::test]
+    async fn hiding_a_show_only_changes_its_visibility_and_undo_survives_restart() {
+        let (store, directory) = test_store().await;
+        store.record_playback(episode(1, 3600.0, Some(3600.0))).await.unwrap();
+        store.record_playback(episode(2, 700.0, Some(700.0))).await.unwrap();
+        let mut movie = playback(90.0, 100);
+        movie.media_id = 7;
+        movie.key = "movie:7:-:-".into();
+        store.record_playback(movie).await.unwrap();
+        let before = serde_json::to_value(store.snapshot().await).unwrap();
+        assert!(before.get("hiddenContinueWatching").is_none());
+        store.set_continue_watching("tv:7:1:2", false).await.unwrap();
+        let loaded = CoreStore::load(store.path.clone()).await.unwrap();
+        let mut hidden = serde_json::to_value(loaded.snapshot().await).unwrap();
+        assert_eq!(hidden.as_object_mut().unwrap().remove("hiddenContinueWatching"), Some(serde_json::json!(["tv:7"])));
+        assert_eq!(hidden, before);
+        loaded.set_continue_watching("tv:7:1:1", true).await.unwrap();
+        let restored = CoreStore::load(store.path.clone()).await.unwrap();
+        assert_eq!(serde_json::to_value(restored.snapshot().await).unwrap(), before);
+        tokio::fs::remove_dir_all(directory).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_failed_hide_preserves_the_card_and_can_be_retried() {
+        let (store, directory) = test_store().await;
+        store.record_playback(playback(120.0, 1)).await.unwrap();
+        let temporary = store.path.with_extension("json.tmp");
+        tokio::fs::create_dir(&temporary).await.unwrap();
+        assert!(store.set_continue_watching("movie:42", false).await.is_err());
+        assert!(store.snapshot().await.hidden_continue_watching.is_empty());
+        tokio::fs::remove_dir(temporary).await.unwrap();
+        let saved = store.set_continue_watching("movie:42", false).await.unwrap();
+        assert!(saved.hidden_continue_watching.contains("movie:42"));
+        tokio::fs::remove_dir_all(directory).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn recording_later_episodes_preserves_the_entire_hidden_history() {
+        let (store, directory) = test_store().await;
+        store.record_playback(playback(120.0, 1)).await.unwrap();
+        store.set_continue_watching("movie:42", false).await.unwrap();
+        for number in 1..=501 {
+            store.record_playback(episode(number, 3599.0, None)).await.unwrap();
+        }
+        let snapshot = store.set_continue_watching("movie:42", true).await.unwrap();
+        assert_eq!(snapshot.history.len(), 502);
+        let loaded = CoreStore::load(store.path.clone()).await.unwrap();
+        assert_eq!(loaded.snapshot().await.history.len(), 502);
+        tokio::fs::remove_dir_all(directory).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn hidden_titles_return_only_on_a_new_accepted_playback_session() {
+        let (store, directory) = test_store().await;
+        store.record_playback(playback(100.0, 100)).await.unwrap();
+        store.set_continue_watching("movie:42", false).await.unwrap();
+        store.record_playback(playback(110.0, 110)).await.unwrap();
+        let mut stale = playback(10.0, 90);
+        stale.session_started = true;
+        store.record_playback(stale).await.unwrap();
+        assert!(store.snapshot().await.hidden_continue_watching.contains("movie:42"));
+        let mut resume = playback(115.0, 120);
+        resume.session_started = true;
+        store.record_playback(resume).await.unwrap();
+        assert!(store.snapshot().await.hidden_continue_watching.is_empty());
+        tokio::fs::remove_dir_all(directory).await.unwrap();
     }
 
     #[tokio::test]
