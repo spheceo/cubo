@@ -1,7 +1,9 @@
 import { strict as assert } from 'node:assert';
 import { test } from 'node:test';
 import type { Stream } from '@cubo/core';
+import { pickPlayhead } from './playhead';
 import {
+  canStartSavedSource,
   forgetSource,
   loadShowSource,
   loadSource,
@@ -11,6 +13,7 @@ import {
   rememberShowSource,
   rememberSource,
 } from './source-affinity';
+import { rankForPlayback } from './source-prefetch';
 import { isAutomaticSource, rankPreviewStreams, rankStreams } from './stream-select';
 
 const english: Stream = {
@@ -54,6 +57,44 @@ test('a remembered lower-quality source gives way to a better tier, not to seede
   const otherSd = { ...sd, infoHash: 'other-sd', seeders: 500 };
   const sameTier = rankStreams([otherSd, sd], { transcode: true, hevc: false }, 'en');
   assert.equal(preferSource(sameTier, sd)[0]?.infoHash, 'sd');
+});
+
+const compact = { ...english, infoHash: 'compact', quality: '720p', seeders: 2 };
+const paused = { positionSeconds: 2193.975, durationSeconds: 2716, updatedAt: 100, infoHash: compact.infoHash };
+
+test('a real resume starts the exact previous file ahead of a newly listed quality upgrade', () => {
+  const otherFile = { ...compact, fileIdx: 2 };
+  assert.equal(canStartSavedSource(compact, paused), true);
+  assert.equal(canStartSavedSource(english, null), true, 'top-tier starts still bypass discovery');
+  assert.equal(canStartSavedSource(null, paused), false);
+  assert.deepEqual(preferSource([english, otherFile], compact, paused), [english, otherFile]);
+  const ranked = rankForPlayback([english, compact], compact, { transcode: true },
+    { originalLanguage: 'en', season: 3, episode: 6, continuity: english }, paused);
+  assert.deepEqual(ranked, [compact, english], 'keep the higher tier as a backup');
+});
+
+test('restarts, short attempts and progress from another release do not pin a lower tier', () => {
+  for (const point of [
+    null, { ...paused, positionSeconds: 119 }, { ...paused, positionSeconds: 2715 },
+    { ...paused, infoHash: 'another' }, { ...paused, infoHash: undefined },
+    pickPlayhead(paused, { positionSeconds: 300, durationSeconds: 2716, updatedAt: 101 }),
+  ]) {
+    assert.equal(canStartSavedSource(compact, point), false);
+    assert.deepEqual(preferSource([english, compact], compact, point), [english, compact]);
+  }
+  assert.equal(canStartSavedSource(compact, { ...paused, positionSeconds: 120 }), true);
+});
+
+test('even a matching resume must pass current device and audio checks', () => {
+  for (const saved of [
+    { ...compact, filename: 'video.hevc.mkv' },
+    { ...compact, title: 'Movie Spanish 🇪🇸' },
+    { ...compact, title: 'Movie English CAM' },
+  ]) {
+    const rank = (found: Stream[]) => rankForPlayback(found, saved, { transcode: false }, { originalLanguage: 'en' }, paused);
+    assert.deepEqual(rank([]), []);
+    assert.deepEqual(rank([english]), [english]);
+  }
 });
 
 test('automatic playback excludes explicit foreign audio and cinema captures', () => {

@@ -7,6 +7,7 @@
  */
 import {
   backdropUrl,
+  type CoreLibrarySnapshot,
   type MediaType,
   type SeasonSummary,
   type Episode,
@@ -95,7 +96,7 @@ import {
 import { ProgressWriter } from '@/lib/progress-writer';
 import { needsReencode, rememberReencode } from '@/lib/decode-fallback';
 import { detectRecapPreview, endWindow, recapWindow, withDialogueCredits, withRecapPreview } from '@/lib/recap-preview';
-import { forgetSource, loadShowSource, loadSource, rememberShowSource, rememberSource } from '@/lib/source-affinity';
+import { canStartSavedSource, forgetSource, loadShowSource, loadSource, rememberShowSource, rememberSource } from '@/lib/source-affinity';
 import { createStartupGate, recentStalls, starvationReason, stalledWithin, type Stall } from '@/lib/starvation';
 import { isNonSpeechCue, loadSubtitleCues, pickReleaseTrack, rankSubtitleTracks, rescaleSubtitleCues, type SubtitleCue } from '@/lib/subtitles';
 import { useDrawerDialog } from '@/lib/use-drawer-dialog';
@@ -536,9 +537,12 @@ export function WatchScreen({
     startIndex: number,
     auto: boolean,
     resumeFrom?: number,
-    /** Candidates that arrive later (Torrentio results behind a remembered
-     *  source); they join the race when they land. */
-    more?: Promise<Stream[]>,
+    opening?: {
+      /** Alternatives still loading behind a remembered source. */
+      more?: Promise<Stream[]>;
+      /** Progress already checked to choose the file for this open. */
+      progress?: { connection: LocalEngineConnection; library: CoreLibrarySnapshot };
+    },
     /** Whether a starving source may be switched away from; defaults to
      *  `auto`. */
     switchable = auto,
@@ -571,8 +575,8 @@ export function WatchScreen({
     try {
       // Usually the page is already connected; read the library beside the
       // check that Core is still the same one, not after it.
-      const known = resumeFrom == null ? core.connection : null;
-      const early = known ? getLibrary(known).catch(() => null) : null;
+      const known = opening?.progress?.connection ?? (resumeFrom == null ? core.connection : null);
+      const early = opening?.progress?.library ?? (known ? getLibrary(known).catch(() => null) : null);
       connection = await core.connect();
       if (stale()) return false;
       if (!connection.sessions) {
@@ -618,7 +622,7 @@ export function WatchScreen({
       switchable,
       startAtFor: (stream) =>
         resumeFrom != null ? resume : resumeForSource(resume, savedInfoHash, stream.infoHash),
-      more,
+      more: opening?.more,
       abort,
       stale,
     });
@@ -1105,16 +1109,23 @@ export function WatchScreen({
       audioTargetRef.current = audio;
       setAudioChoice(choice);
       const savedSource = loadSource(itemKey);
+      // Only a lower tier depends on this being a real resume. On a deep
+      // link Core may have newer progress than the browser (even a finish).
+      // Use the opening library read for both the source and the position.
+      const local = savedSource && qualityRank(savedSource) > 0 ? loadPlayhead(itemKey) : null;
+      const library = connection && local && canStartSavedSource(savedSource, local)
+        ? await getLibrary(connection).catch(() => null)
+        : null;
+      if (cancelled) return;
+      const progress = connection && library ? { connection, library } : undefined;
+      const watched = library?.history.find((item) => item.key === itemKey);
+      const playhead = pickPlayhead(local, watched ? playheadOf(watched) : null);
       const continuity = mediaType === 'tv' ? loadShowSource(mediaId) : null;
       const rank = (found: Stream[], saved: Stream | null) =>
-        rankForPlayback(found, saved, connection, { originalLanguage, audio, season, episode, continuity });
+        rankForPlayback(found, saved, connection, { originalLanguage, audio, season, episode, continuity }, playhead);
       sourceRefreshRef.current = foundPromise.then((found) => rank(found, savedSource));
       try {
-        // Only a remembered source in the top tier starts before Torrentio
-        // answers; a lower one waits to see whether a better tier exists.
-        const preferred = savedSource && qualityRank(savedSource) === 0
-          ? rank([], savedSource)
-          : [];
+        const preferred = canStartSavedSource(savedSource, playhead) ? rank([], savedSource) : [];
         if (preferred.length > 0 && connection) {
           setSources(preferred);
           // Alternatives join the race as soon as Torrentio answers, so a
@@ -1122,7 +1133,7 @@ export function WatchScreen({
           const alternatives = foundPromise.then((found) =>
             rank(found.filter((stream) => stream.infoHash !== savedSource?.infoHash), null),
           );
-          const started = await startRef.current(preferred, 0, true, undefined, alternatives);
+          const started = await startRef.current(preferred, 0, true, undefined, { more: alternatives, progress });
           if (cancelled || storageBlockedRef.current) return;
           if (started) {
             void foundPromise.then((found) => {
@@ -1177,7 +1188,7 @@ export function WatchScreen({
           );
           return;
         }
-        void startRef.current(ranked, 0, true);
+        void startRef.current(ranked, 0, true, undefined, { progress });
       } catch {
         if (cancelled) return;
         setStatus('error');

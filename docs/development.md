@@ -54,18 +54,27 @@ lists recipes. `just dev` starts Cubo Core (`cargo run -p cubo-cli -- serve
   in Chrome on phone and desktop layouts. It also checks missing and
   broken artwork across browsing, Library and search. The test uses
   `CHROME_BIN` and intercepts all requests.
-- `just test-playback-ui` builds the app, generates 1080p fixtures with
+- `just test-playback-ui` builds the app, generates 720p and 1080p fixtures with
   ffmpeg and plays them in Chrome against a new loopback Core. It needs
   H.264 playback, an ffmpeg build with libx264, and about 2 GiB free
   in `TMPDIR`. Set `CHROME_BIN` for Chromium. Each case has its own
   1 GiB download budget. A local relay controls the seeder's speed.
   The reported download peak excludes converted segments. Use a scratch
   directory on disk for long runs.
-  - Run a single case with `just test-playback-ui stale`, `resume`,
-    `recovered`, `fallback`, `outage`, `slowdown` or `paced`. The default
-    runs all seven. The two longest run for 330 seconds each in real
+  - Run a single case with `just test-playback-ui stale`, `resume`, `return`,
+    `restart`, `recovered`, `fallback`, `outage`, `slowdown` or `paced`. The default
+    runs all nine. The two longest run for 330 seconds each in real
     time. The paced case limits a 16 MiB piece source to 655 KiB/s to
     catch an interruption immediately after a cold resume.
+  - `just test-playback-ui return` closes a working 720p session, adds a
+    1080p alternative and opens Home. After the peer grace period, it
+    clicks Continue Watching and checks which file Home warmed and Play
+    opened. The first 40 seconds run at 210 KiB/s, enough for the original
+    file. The test requires a fast first frame and a minute without stalls.
+    Use `CUBO_LAB_SECONDS=2710` to reproduce the late resume at 36:34.
+  - `just test-playback-ui restart` opens the player directly with a newer
+    completion on Core and an older 720p position in the browser. It checks
+    that playback starts at zero and the available 1080p release wins.
   - `CUBO_LAB_SECONDS=2650` reproduces a resume around 38:08 with
     longer fixtures. Allow 7 GiB of temporary space for the full set.
     `just test-playback-ui full` separately plays one 44-minute episode

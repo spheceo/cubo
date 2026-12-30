@@ -1,4 +1,5 @@
 import type { Stream } from '@cubo/core';
+import { CROSS_SOURCE_RESUME_MIN, playableResume, type StoredPlayhead } from './playhead';
 import { qualityRank, streamKey, weakSwarmRank } from './stream-select';
 
 const STORAGE_KEY = 'cubo.sources.v1';
@@ -95,16 +96,24 @@ export function preferContinuity(streams: Stream[], previous: Stream | null): St
   return [match, ...streams.filter((stream) => stream !== match)];
 }
 
-/** Provider order and seeder counts fluctuate; neither should switch rips.
- * A better quality tier does: a remembered 480p that won a race gives way
- * once the ranking leads with a 1080p. The caller still applies current
- * codec, size and language eligibility. */
-export function preferSource(streams: Stream[], saved: Stream | null): Stream[] {
+/** Core retains verified video around the playhead for the file that
+ * played. Give it a head start on a real resume. Short attempts and
+ * restarts still seek the best tier. */
+export function canStartSavedSource(saved: Stream | null, playhead?: StoredPlayhead | null): boolean {
+  if (!saved) return false;
+  return qualityRank(saved) === 0 || (playhead?.infoHash === saved.infoHash
+    && playableResume(playhead.positionSeconds, playhead.durationSeconds) >= CROSS_SOURCE_RESUME_MIN);
+}
+
+/** Apply affinity only among sources that passed today's eligibility checks.
+ * Keep the same order when discovery fills in alternatives after startup. */
+export function preferSource(streams: Stream[], saved: Stream | null, playhead?: StoredPlayhead | null): Stream[] {
   if (!saved) return streams;
   const key = streamKey(saved);
   const matching = streams.find((stream) => streamKey(stream) === key);
   if (!matching) return streams;
-  if (streams[0] && qualityRank(streams[0]) < qualityRank(matching)) return streams;
+  if (streams[0] && qualityRank(streams[0]) < qualityRank(matching)
+    && !canStartSavedSource(matching, playhead)) return streams;
   return [matching, ...streams.filter((stream) => streamKey(stream) !== key)];
 }
 

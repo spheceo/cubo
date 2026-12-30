@@ -2,14 +2,20 @@
 
 ## Remembering sources
 
-Successful playback remembers the exact torrent and file per movie/episode
-in that browser (`source-affinity.ts`). Reopening tries that source while
-alternatives load in parallel. Seeder-count changes alone must not switch
-releases; a better quality tier does. Only a remembered top-tier (1080p)
-source starts before Torrentio answers. A lower one waits for the list and leads only if nothing
-ranks in a better tier, so a 480p that won one race is not replayed forever. Failed
-sources are forgotten and excluded from further automatic attempts in the
-same session; an explicit retry resets that exclusion.
+Successful playback remembers the exact torrent and file per movie or
+episode in that browser (`source-affinity.ts`). Home, title details and
+Play try that file first when the selected playhead matches its hash and
+resumes at least two minutes in (`CROSS_SOURCE_RESUME_MIN`). This reuses
+video already verified at the playhead even if a higher resolution has
+appeared. The file must still pass the current device, size and audio
+checks. Discovery runs in parallel so backups can join if it stalls.
+
+For a restart, a short attempt or progress without a matching source,
+only a remembered top-tier (1080p) file gets that head start. Other
+remembered files yield to a better quality tier. Seeder-count changes
+alone do not switch releases. Failed sources are forgotten and excluded
+from further automatic attempts in the same session. An explicit retry
+resets that exclusion.
 
 A show's next episode plays from the release its last episode played from
 (`preferContinuity`): the same season pack when it carries the episode (its

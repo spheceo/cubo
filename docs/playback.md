@@ -50,7 +50,9 @@ re-encodes it; the player decodes on the viewing Mac.
   queries together. Core discovery shares concurrent probes. Refresh the
   library and update check only when the connection changes.
 - On a fresh automatic selection, `raceSessions` starts two candidates
-  together. A remembered release can start alone while discovery runs.
+  together. A remembered top-tier release or the file matching a watch
+  at least two minutes in can start alone while discovery runs. Use the
+  [same choice for Home and title warm-up](sources-and-audio.md#remembering-sources).
   Backups join at two-second intervals when no header or initial segment
   is downloading well. Close the losers once quality and audio allow it.
 - A ready HLS playlist can come from a cached probe while the bytes at

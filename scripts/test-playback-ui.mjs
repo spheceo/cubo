@@ -20,9 +20,12 @@ const pack = 'Pack.S01E02.1080p.mkv';
 const following = 'Pack.S01E03.1080p.mkv';
 const backup = 'Safety.S01E02.1080p.mkv';
 const single = 'Single.S01E02.1080p.mp4';
+const compact = 'Compact.S01E02.720p.mp4';
 const scenarios = {
   stale: [single, backup],
   resume: [single],
+  return: [compact, backup],
+  restart: [compact, backup],
   recovered: [pack, backup],
   fallback: [pack, backup],
   outage: [pack],
@@ -51,10 +54,12 @@ const root = mkdtempSync(join(tmpdir(), 'cubo-playback-'));
 
 function fixture(file) {
   const [rate, audio, keyframes] = file === single ? [7900, 'eac3', 10]
+    : file === compact ? [1100, 'eac3', 10]
     : file === pack ? [4975, 'aac', 8] : [3500, 'aac', 6];
   const clip = join(root, 'clip-' + file);
   const run = (...args) => execFileSync('ffmpeg', ['-v', 'error', '-nostdin', ...args]);
-  run('-f', 'lavfi', '-i', 'testsrc2=size=1920x1080:rate=24', '-f', 'lavfi', '-i', 'anullsrc=r=48000:cl=stereo',
+  const size = file === compact ? '1280x720' : '1920x1080';
+  run('-f', 'lavfi', '-i', `testsrc2=size=${size}:rate=24`, '-f', 'lavfi', '-i', 'anullsrc=r=48000:cl=stereo',
     '-t', '120', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-threads', '4', '-preset', 'ultrafast',
     '-g', String(keyframes * 24), '-sc_threshold', '0', '-b:v', rate + 'k', '-minrate', rate + 'k',
     '-maxrate', rate + 'k', '-bufsize', rate + 'k', '-x264-params', 'nal-hrd=cbr',
@@ -107,13 +112,18 @@ async function run(browser, binary, scenario) {
   const [primary] = files;
   const season = scenario === 'season';
   const today = scenario === 'today';
+  const returning = scenario === 'return';
+  const restarting = scenario === 'restart';
+  const resuming = returning || scenario === 'resume';
   const handoff = today || scenario === 'handoff' || season;
   const episodeDate = today ? new Intl.DateTimeFormat('sv-SE', { dateStyle: 'short' }).format() : '2020-01-01';
   // At 557.976s only 2s of the first verified piece are playable.
+  // For longer return fixtures reproduce the reported position at 36:34.
   const start = today ? duration - 82.024
+    : returning ? Math.min(2193.974754, duration - 362.024)
     : ['stale', 'resume', 'paced', 'handoff'].includes(scenario) ? duration - 362.024
     : ['outage', 'slowdown'].includes(scenario) ? Math.min(500, duration - 400) : 0;
-  const seconds = { stale: 15, resume: 45, recovered: 60, fallback: 155, outage: Math.max(330, 145 + outageSeconds),
+  const seconds = { stale: 15, resume: 45, return: 60, restart: 10, recovered: 60, fallback: 155, outage: Math.max(330, 145 + outageSeconds),
     slowdown: 330, paced: 110, handoff: 475, today: 190, full: duration + 15, season: 2 * duration + 30 }[scenario];
   const dir = mkdtempSync(join(root, scenario + '-'));
   const seed = mkdtempSync(join(dir, 'seed-'));
@@ -135,13 +145,16 @@ async function run(browser, binary, scenario) {
   const exited = once(engine, 'close');
   const sockets = new Set();
   const relays = new Map();
-  const selected = [], errors = [], waits = [], prefetch = [];
+  const selected = [], errors = [], waits = [], prefetch = [], returnRequests = [];
   let opened, first, stalled, lastPosition = 0, ended = false, held = false, peak = 0;
   const episodeEnds = [];
   let firstEnd, nextStart, transitionSeconds, lastSession;
   const age = () => first ? clock() - first : 0;
   function rate(file) {
     if (!opened) return 48000;
+    // Enough for the previous 720p release. A newly listed 1080p file
+    // can start from a warm fragment but drains it before peers catch up.
+    if (returning) return clock() - opened < 40 ? 210 : 3200;
     if (file !== primary) return 6000;
     if (scenario === 'stale') return 10;
     if (scenario === 'resume') return clock() - opened < 16 ? 0 : 12000;
@@ -179,18 +192,18 @@ async function run(browser, binary, scenario) {
     }
     const cache = await api('/v1/cache');
     assert.equal(cache.maxBytes, 1024 * mib);
-    if (['stale', 'resume', 'recovered', 'fallback'].includes(scenario)) {
-      const resumeSeconds = scenario === 'resume' ? Math.floor((start - 30) / 10) * 10 : 0;
+    if (resuming || restarting || ['stale', 'recovered', 'fallback'].includes(scenario)) {
+      const resumeSeconds = resuming ? Math.floor((start - 30) / 10) * 10 : 0;
       const initial = await api('/v1/sessions', 'POST', local(primary, { mediaKey: key, resumeSeconds, hevc: false }));
       const session = '/v1/sessions/' + initial.id;
       const limit = clock() + 45;
       while (true) {
         const status = await api(session);
         assert(status.phase !== 'failed' && clock() < limit, 'Could not warm the test source');
-        if (status.remux?.readyAheadSeconds > (scenario === 'resume' ? 70 : 1)) break;
+        if (status.remux?.readyAheadSeconds > (resuming ? 70 : 1)) break;
         await wait(50);
       }
-      if (scenario === 'resume') {
+      if (resuming) {
         const segment = await fetch(core + session + '/hls/' + (resumeSeconds / 10) + '.m4s?token=' + token);
         assert(segment.ok);
         await segment.arrayBuffer();
@@ -208,13 +221,15 @@ async function run(browser, binary, scenario) {
       }
     }
 
-    const streams = files.map((file, i) => ({
-      name: 'Local 1080p', title: file + '\n👤 ' + (i ? 30 : 100) + ' 💾 1.5 GB',
+    const quality = (file) => file === compact ? '720p' : '1080p';
+    const seeders = (file) => file === compact ? 2 : file === primary ? 100 : 30;
+    const streams = files.map((file) => ({
+      name: 'Local ' + quality(file), title: file + '\n👤 ' + seeders(file) + ' 💾 1.5 GB',
       infoHash: magnets[file].split(':').at(-1), fileIdx: handoff ? undefined : 0,
       behaviorHints: { filename: file, videoSize: statSync(join(root, file)).size },
     }));
-    const saved = { ...streams[0], filename: primary, quality: '1080p',
-      sizeBytes: streams[0].behaviorHints.videoSize, trackers: [], seeders: 100 };
+    const saved = { ...streams[0], filename: primary, quality: quality(primary),
+      sizeBytes: streams[0].behaviorHints.videoSize, trackers: [], seeders: seeders(primary) };
     page.on('pageerror', (e) => errors.push(e.message));
     await page.exposeFunction('mediaEvent', (type, position, aheadSeconds, quality) => {
       if (type === 'ended') episodeEnds.push({ position, ...quality });
@@ -242,10 +257,13 @@ async function run(browser, binary, scenario) {
       }
       if (type === 'ended') ended = true;
     });
-    await page.addInitScript(({ key, saved, start, duration }) => {
+    await page.addInitScript(({ key, saved, start, duration, restarting }) => {
       localStorage.setItem('cubo.sources.v1', JSON.stringify({ [key]: saved }));
+      // In the restart case a different device finished the episode
+      // after this browser saved a lower-quality in-progress release.
       localStorage.setItem('cubo.playhead', JSON.stringify({ [key]: {
-        positionSeconds: start, durationSeconds: duration, updatedAt: Date.now(), infoHash: saved.infoHash,
+        positionSeconds: restarting ? 240 : start, durationSeconds: duration,
+        updatedAt: Date.now() - (restarting ? 60000 : 0), infoHash: saved.infoHash,
       } }));
       const seen = new WeakSet();
       for (const name of ['loadstart', 'waiting', 'playing', 'ended']) {
@@ -272,12 +290,14 @@ async function run(browser, binary, scenario) {
           window.mediaEvent(name, v.currentTime, ahead);
         }, true);
       }
-    }, { key, saved, start, duration });
+    }, { key, saved, start, duration, restarting });
     await page.route('**/*', async (route) => {
       const req = route.request();
-      const { origin, pathname: p } = new URL(req.url());
+      const { origin, pathname: p, hostname } = new URL(req.url());
+      if (returning && hostname === 'image.tmdb.org') return route.fulfill({ contentType: 'image/svg+xml',
+        body: '<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8"/></svg>' });
       if (origin !== core) return route.abort();
-      if (p === '/watch/tv/123456' || p.startsWith('/assets/')) {
+      if (p === '/' || p === '/watch/tv/123456' || p.startsWith('/assets/')) {
         const file = p.startsWith('/assets/') ? p.slice(1) : 'index.html';
         return route.fulfill({ path: fileURLToPath(new URL(file, dist)) });
       }
@@ -313,6 +333,7 @@ async function run(browser, binary, scenario) {
         const file = files.find((f) => body.magnet.split('&')[0] === magnets[f]);
         assert(file, 'Unknown local fixture');
         const response = await route.fetch({ postData: local(file, body) });
+        if (returning) returnRequests.push({ path: p, file, at: body.resumeSeconds });
         if (body.nextForSession) prefetch.push(response.status());
         if (handoff && p === '/v1/sessions' && response.ok()) lastSession = (await response.json()).id;
         return route.fulfill({ response });
@@ -326,10 +347,28 @@ async function run(browser, binary, scenario) {
       }
       return route.fulfill({ status: 404, json: {} });
     });
+    const watch = '/watch/tv/123456?season=1&episode=2';
+    if (returning || restarting) {
+      await api('/v1/library/progress', 'POST', {
+        key, mediaId: 123456, mediaType: 'tv', title: 'Lab', imdbId: 'tt90123456',
+        season: 1, episode: 2, positionSeconds: restarting ? duration : start, durationSeconds: duration,
+        watchHref: watch, detailHref: '/tv/123456', backdropPath: '/lab.jpg', posterPath: '/lab.jpg',
+      });
+    }
+    if (returning) {
+      const [warm] = await Promise.all([
+        page.waitForResponse(core + '/v1/prefetch', { timeout: 10000 }),
+        page.goto(core + '/', { waitUntil: 'domcontentloaded' }),
+      ]);
+      assert.equal(warm.status(), 202, 'Core did not accept the Home warm-up');
+      // Stay on Home past the session handoff and prefetch peer grace.
+      await wait(24000);
+    }
     opened = clock();
     let logAt = opened + 60;
     let frames, dropped;
-    await page.goto(core + '/watch/tv/123456?season=1&episode=2', { waitUntil: 'domcontentloaded' });
+    if (returning) await page.getByRole('link', { name: /^Continue Lab/ }).click({ timeout: 5000 });
+    else await page.goto(core + watch, { waitUntil: 'domcontentloaded' });
     const startupLimit = scenario === 'paced' || handoff ? 130 : 90;
     // Finish measuring recoverable stalls. They still fail the test below.
     while (!ended && age() < seconds && !errors.some((error) => error !== 'playback_stall')
@@ -349,7 +388,7 @@ async function run(browser, binary, scenario) {
       }
     }
     console.log(JSON.stringify({ scenario, firstFrameSeconds: first ? first - opened : null,
-      position: lastPosition, selected, waits, transitionSeconds, prefetch,
+      position: lastPosition, selected, waits, transitionSeconds, prefetch, returnRequests: returning ? returnRequests : undefined,
       peakDownloadMiB: peak / mib, ended, episodeEnds, frames, dropped, errors }));
     assert.deepEqual(errors, []);
     assert(first && !stalled, 'Playback never started or failed to recover');
@@ -365,7 +404,15 @@ async function run(browser, binary, scenario) {
       assert(ended && episodeEnds.length === (season ? 2 : 1), 'Playback ended early');
       assert(episodeEnds.every((e) => e.position >= duration - 1 && e.frames > 0), 'Expected full episode playback');
     }
+    if (returning) {
+      assert.deepEqual(returnRequests, [
+        { path: '/v1/prefetch', file: primary, at: start },
+        { path: '/v1/sessions', file: primary, at: start },
+      ]);
+      assert(first - opened < 5, 'Waited for the quality upgrade despite cached video');
+    }
     if (scenario === 'resume') assert(first - opened < 10, 'Waited on the network to resume');
+    if (restarting) assert(lastPosition < 15, 'Ignored newer completion on Core');
     if (scenario === 'stale') assert(first - opened < 20, 'Stale source cancelled the backup');
     if (scenario === 'recovered') assert(held && first - opened >= 33, 'Missing delayed segment');
     if (scenario === 'fallback') {
@@ -375,7 +422,7 @@ async function run(browser, binary, scenario) {
       const [handoff] = interruptions;
       assert(handoff.seconds < 8 && Math.abs(handoff.at - handoff.resumedAt) < 1);
     } else {
-      assert.deepEqual(selected, handoff ? [pack, following] : [scenario === 'stale' ? backup : primary]);
+      assert.deepEqual(selected, handoff ? [pack, following] : [restarting || scenario === 'stale' ? backup : primary]);
       assert(!waits.some((w) => w.seconds >= 0.25), 'Unexpected interruption');
     }
     if (handoff) {

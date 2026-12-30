@@ -8,11 +8,11 @@
 import type { LibraryItem, MediaType, Stream } from '@cubo/core';
 import { buildMagnet, prefetchSource, type LocalEngineConnection } from './local-engine';
 import { playbackKey } from './library';
-import { loadPlayhead, playheadOf, resumeForSource, resumeSeconds } from './playhead';
+import { loadPlayhead, pickPlayhead, playableResume, playheadOf, resumeForSource, type StoredPlayhead } from './playhead';
 import { supportsHevcRemux } from './media-compatibility';
-import { loadShowSource, loadSource, preferContinuity, preferSource } from './source-affinity';
+import { canStartSavedSource, loadShowSource, loadSource, preferContinuity, preferSource } from './source-affinity';
 import { fetchStreams } from './stream-cache';
-import { isAutomaticSource, qualityRank, rankStreams, type AudioTarget } from './stream-select';
+import { isAutomaticSource, rankStreams, type AudioTarget } from './stream-select';
 import { savedAudioTarget } from './audio-choice';
 import { onCacheClear } from './cache-events';
 
@@ -50,6 +50,7 @@ export function rankForPlayback(
   saved: Stream | null,
   connection: Pick<LocalEngineConnection, 'transcode'> | null,
   target: Pick<PrefetchTarget, 'originalLanguage' | 'audio' | 'season' | 'episode' | 'continuity'>,
+  playhead?: StoredPlayhead | null,
 ): Stream[] {
   const audio = target.audio === undefined ? target.originalLanguage : target.audio;
   const candidates = saved
@@ -70,7 +71,7 @@ export function rankForPlayback(
       ? { season: target.season, episode: target.episode }
       : null,
   ).filter((stream) => isAutomaticSource(stream, audio));
-  const preferred = preferSource(ranked, saved);
+  const preferred = preferSource(ranked, saved, playhead);
   if (saved && preferred[0]?.infoHash === saved.infoHash) return preferred;
   return preferContinuity(preferred, target.continuity ?? null);
 }
@@ -82,29 +83,30 @@ export async function prefetchTitle(
   if (!connection?.sessions || !target.imdbId) return;
   const key = playbackKey(target.mediaType, target.mediaId, target.season, target.episode);
   const local = loadPlayhead(key);
-  const resume = resumeSeconds(local, target.watched ? playheadOf(target.watched) : null);
+  const playhead = pickPlayhead(local, target.watched ? playheadOf(target.watched) : null);
+  const resume = playhead ? playableResume(playhead.positionSeconds, playhead.durationSeconds) : 0;
   const audio = target.audio === undefined
     ? savedAudioTarget(target.mediaType, target.mediaId, target.originalLanguage)
     : target.audio;
   const continuity = target.mediaType === 'tv' ? loadShowSource(target.mediaId) : null;
   const saved = loadSource(key);
+  const startSaved = canStartSavedSource(saved, playhead);
   const cacheKey = JSON.stringify([connection.baseUrl, key, audio, Math.floor(resume / 30),
-    saved?.infoHash, saved?.fileIdx, target.nextForSession]);
+    saved?.infoHash, saved?.fileIdx, startSaved, target.nextForSession]);
   const now = Date.now();
   if ((recent.get(cacheKey) ?? 0) > now - PREFETCH_TTL_MS) return;
   recent.set(cacheKey, now);
   if (recent.size > 48) recent.delete(recent.keys().next().value!);
 
-  const rank = (found: Stream[]) => rankForPlayback(found, saved, connection, { ...target, audio, continuity })[0];
+  const rank = (found: Stream[]) => rankForPlayback(found, saved, connection, { ...target, audio, continuity }, playhead)[0];
   const found = fetchStreams(
     target.mediaType,
     target.imdbId,
     target.season ?? undefined,
     target.episode ?? undefined,
   ).catch(() => [] as Stream[]);
-  // Just like Play, start a remembered top-tier source immediately while
-  // refreshing alternatives for the race in parallel.
-  const early = saved && qualityRank(saved) === 0 ? rank([]) : null;
+  // Warm the same file Play can open while discovery runs.
+  const early = startSaved ? rank([]) : null;
   const choice = early ?? rank(await found);
   if (recent.get(cacheKey) !== now) return;
   const accepted = choice && await prefetchSource(connection, {
