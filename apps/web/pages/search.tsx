@@ -23,7 +23,9 @@ export function SearchPage() {
     ...tmdbQueries.search(debounced),
     enabled: debounced.length > 0,
     placeholderData: keepPreviousData,
-    select: (items) => items.filter((item) => item.posterPath || item.backdropPath),
+    // A specific title is still findable even when the catalogue has no art.
+    select: (items) => items.filter((item) => item.posterPath?.trim() || item.backdropPath?.trim()
+      || item.title.trim().localeCompare(debounced, undefined, { sensitivity: 'base' }) === 0),
   });
 
   const loading = query.length > 0 && (results.isLoading || debounced !== query);

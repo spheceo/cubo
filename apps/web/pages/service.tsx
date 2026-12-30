@@ -30,6 +30,7 @@ import {
   type CatalogOrder,
 } from '@/lib/streaming-services';
 import { useDocumentTitle } from '@/lib/use-document-title';
+import { useBrowseArtwork, type BrowseArtwork } from '@/lib/use-browse-artwork';
 import { useStreamingServices } from '@/lib/use-streaming-services';
 
 /** How far back "new" reaches for the hero. */
@@ -153,10 +154,13 @@ export function ServicePage() {
     'newest',
   );
 
+  const artwork = useBrowseArtwork();
+  const ranked = top.data?.results.filter(artwork.hasPoster).slice(0, 10);
+  const recentTitles = fresh.items.filter(artwork.hasBackdrop).slice(0, 12);
   const hero =
     [newShows, newMovies, shows, movies]
       .flatMap((pool) => pool.items)
-      .find((item) => item.backdropPath) ?? null;
+      .find(artwork.hasHero) ?? null;
   const heroLoading = !hero && [newShows, newMovies, shows, movies].some((pool) => pool.loading);
   const heroDetails = useQuery({
     ...tmdbQueries.details(hero?.mediaType ?? 'tv', hero?.id ?? 0),
@@ -196,13 +200,13 @@ export function ServicePage() {
     : GROUP_GENRES[mediaType].flatMap((id) => genres.filter((genre) => genre.id === id));
 
   return (
-    <main className="min-h-dvh bg-background pb-16 text-white">
+    <main className="min-h-dvh bg-background pb-16 text-white" onErrorCapture={artwork.onErrorCapture}>
       <div className="relative">
-        {heroDetails.data && provider ? (
-          <FeaturedHero item={heroDetails.data} kind={`New on ${provider.name}`} />
+        {hero && heroDetails.data && provider ? (
+          <FeaturedHero item={heroDetails.data} backdropPath={hero.backdropPath} kind={`New on ${provider.name}`} />
         ) : heroLoading || heroDetails.isLoading || !provider ? (
           <HeroSkeleton />
-        ) : null}
+        ) : <div className="h-36" />}
 
         <div className="absolute inset-x-0 top-20 z-20 flex flex-wrap items-center gap-4 px-6 sm:px-10">
           <Link
@@ -260,19 +264,19 @@ export function ServicePage() {
               <span className="ml-3 text-base font-semibold text-faint">{regionName(rankRegion)}</span>
             ) : null}
           </h2>
-          {top.data?.results.length ? (
-            <TopTen items={top.data.results.filter((item) => item.posterPath).slice(0, 10)} />
+          {ranked?.length ? (
+            <TopTen items={ranked} />
           ) : (
-            <RowPlaceholder loading={!top.isError} tall />
+            <RowPlaceholder loading={!top.data && !top.isError} tall />
           )}
         </section>
 
         <section className="space-y-5">
           <h2 className="text-3xl font-bold">New on {provider?.name}</h2>
-          {fresh.items.length ? (
+          {recentTitles.length ? (
             <div>
               <ScrollRow className="gap-4 pt-2 pb-2" label={`New on ${provider?.name}`}>
-                {fresh.items.slice(0, 12).map((item) => (
+                {recentTitles.map((item) => (
                   <NewCard key={item.id} item={item} date={shortDate(item.releaseDate)} />
                 ))}
               </ScrollRow>
@@ -286,6 +290,7 @@ export function ServicePage() {
           <>
             <GroupRow
               title="Top rated"
+              hasPoster={artwork.hasPoster}
               provider={provider}
               regions={regions}
               query={{ ...filters, sortBy: 'rating', minVoteCount: 100 }}
@@ -294,6 +299,7 @@ export function ServicePage() {
             {groups.map((genre) => (
               <GroupRow
                 key={`${mediaType}:${genre.id}`}
+                hasPoster={artwork.hasPoster}
                 title={genre.name}
                 provider={provider}
                 regions={regions}
@@ -458,12 +464,14 @@ function useNearViewport(ref: RefObject<HTMLElement | null>): boolean {
  *  disappears when that slice is empty. */
 function GroupRow({
   title,
+  hasPoster,
   provider,
   regions,
   query,
   order,
 }: {
   title: string;
+  hasPoster: BrowseArtwork['hasPoster'];
   provider: WatchProvider;
   regions: string[];
   query: Omit<DiscoverQuery, 'providerIds' | 'region'>;
@@ -472,7 +480,7 @@ function GroupRow({
   const ref = useRef<HTMLDivElement>(null);
   const near = useNearViewport(ref);
   const pool = usePooled(provider, regions, query, order, near);
-  const items = pool.items.filter((item) => item.posterPath);
+  const items = pool.items.filter(hasPoster);
   if (pool.failed || (near && !pool.loading && items.length === 0)) return null;
 
   return (

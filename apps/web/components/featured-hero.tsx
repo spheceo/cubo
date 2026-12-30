@@ -34,12 +34,15 @@ export function HeroTitle({ title, compact = false }: { title: string; compact?:
 
 export function FeaturedHero({
   item,
+  backdropPath = item.backdropPath,
   kind: kindOverride,
   home = false,
   personalized = false,
   partial = false,
 }: {
   item: MediaDetails;
+  /** Keep the artwork selected from the list when full details arrive. */
+  backdropPath?: string | null;
   kind?: string;
   home?: boolean;
   personalized?: boolean;
@@ -52,7 +55,7 @@ export function FeaturedHero({
   const descriptionRef = useRef<HTMLDivElement>(null);
   const [previewing, setPreviewing] = useState(false);
   const hasPreviewed = useRef(false);
-  const image = backdropUrl(item.backdropPath, 'w1280');
+  const image = backdropUrl(backdropPath, 'w1280');
   const year = item.releaseDate.slice(0, 4);
   const nextAirs = item.nextEpisode ? formatNextEpisodeLabel(item.nextEpisode) : null;
   const kind = personalized

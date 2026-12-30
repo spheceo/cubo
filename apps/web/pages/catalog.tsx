@@ -4,6 +4,7 @@ import { CatalogError } from '@/components/catalog-error';
 import { CatalogLanding } from '@/components/catalog-landing';
 import { HeroSkeleton, MediaRowsSkeleton } from '@/components/page-skeletons';
 import { partialDetails } from '@/lib/partial-details';
+import { useBrowseArtwork } from '@/lib/use-browse-artwork';
 import { useFeaturedTitle } from '@/lib/use-featured-title';
 import { tmdbQueries } from '@/lib/queries';
 import { useDocumentTitle } from '@/lib/use-document-title';
@@ -30,10 +31,12 @@ export function CatalogPage({ mediaType }: { mediaType: MediaType }) {
   const current = useQuery(tmdbQueries.collection(mediaType, 'current'));
   const popular = useQuery(tmdbQueries.collection(mediaType, 'popular'));
   const topRated = useQuery(tmdbQueries.collection(mediaType, 'top_rated'));
+  const artwork = useBrowseArtwork();
   const featuredTitle = useFeaturedTitle(`catalog:${mediaType}`,
     trending.data && current.data && popular.data && topRated.data
       ? [...trending.data, ...current.data, ...popular.data, ...topRated.data]
       : null,
+    artwork.hasHero,
   );
   const featuredId = featuredTitle?.id;
   const featured = useQuery({
@@ -64,7 +67,8 @@ export function CatalogPage({ mediaType }: { mediaType: MediaType }) {
   return (
     <CatalogLanding
       mediaType={mediaType}
-      featured={featured.data ?? null}
+      artwork={artwork}
+      featured={featuredTitle && featured.data ? { ...featured.data, backdropPath: featuredTitle.backdropPath } : null}
       featuredPartial={featured.isPlaceholderData}
       sections={[
         { title: trendingTitle, items: trending.data },

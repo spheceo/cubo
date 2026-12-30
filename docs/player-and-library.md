@@ -148,6 +148,12 @@
 
 ## Library and browsing
 
+- On Home, Movies, TV Shows and service pages, require a poster for
+  portrait cards and a backdrop for wide cards and banners. Skip missing
+  images before applying row limits. If an image fails, exclude that URL
+  for the current page visit, fill its slot from the remaining titles
+  and omit empty Home rows. Keep the underlying library, saved titles
+  and progress intact. An exact title search can return a title without art.
 - Back on a service catalogue goes to Home. The player's Back button also
   goes to Home when playback started from a service catalogue.
 - Continue Watching (`continueWatchingEntries` in `lib/library.ts`) has

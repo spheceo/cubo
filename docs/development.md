@@ -51,8 +51,9 @@ lists recipes. `just dev` starts Cubo Core (`cargo run -p cubo-cli -- serve
   executable. The test intercepts all requests and runs without a live Core.
 - `just test-home-ui` exercises the release banner, time zones, drawer,
   source readiness, Undo, a failed hide and slow catalogue responses
-  in Chrome on phone and desktop layouts. It also uses `CHROME_BIN`
-  and intercepts all requests.
+  in Chrome on phone and desktop layouts. It also checks missing and
+  broken artwork across browsing, Library and search. The test uses
+  `CHROME_BIN` and intercepts all requests.
 - `just test-playback-ui` builds the app, generates 1080p fixtures with
   ffmpeg and plays them in Chrome against a new loopback Core. It needs
   H.264 playback, an ffmpeg build with libx264, and about 2 GiB free

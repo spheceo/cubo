@@ -33,6 +33,14 @@ const fallback = show(6, 'Severance', 'tt0000006', false);
 fallback.overview = 'Unexpected colleagues working at an office.';
 const catalog = [game, second, drama, pick, similar, fallback];
 
+// A wide backdrop alone cannot fill a poster card. Include the inverse,
+// missing artwork, and a valid-looking path whose download fails.
+const wideOnly = { ...drama, id: 71, name: 'So You Think', first_air_date: '1976-01-01', poster_path: null };
+const noArt = { ...wideOnly, id: 72, name: 'No Artwork', backdrop_path: null };
+const broken = { ...wideOnly, id: 73, name: 'Broken Artwork', poster_path: '/missing.jpg', backdrop_path: '/missing.jpg' };
+const posterOnly = { ...wideOnly, id: 74, name: 'Poster Only', poster_path: '/poster.jpg', backdrop_path: null };
+const artwork = [wideOnly, noArt, broken, posterOnly];
+
 function watched(show, progress = 1, episode = 5) {
   return {
     key: `tv:${show.id}:3:${episode}`, mediaType: 'tv', mediaId: show.id, title: show.name,
@@ -48,12 +56,16 @@ async function exercise(viewport) {
   page.setDefaultTimeout(6000);
   const errors = [];
   page.on('pageerror', (err) => errors.push(err.message));
-  const history = [watched(game, 0.93), watched(second), watched(drama, 0.55), watched(game, 0.94, 4)];
+  const history = [watched(game, 0.93), watched(second), { ...watched(drama, 0.55), logoPath: '/missing.jpg' }, watched(game, 0.94, 4),
+    watched(noArt, 0.1), watched(broken, 0.1)];
   const saved = structuredClone(history);
-  const library = { history, hiddenContinueWatching: [], analytics: { totalWatchSeconds: 5000, titlesStarted: 3, titlesCompleted: 2 }, watchLater: [] };
+  const watchLater = artwork.map((item) => ({ ...watched(item), posterPath: item.poster_path }));
+  const library = { history, hiddenContinueWatching: [], analytics: { totalWatchSeconds: 5000, titlesStarted: 3, titlesCompleted: 2 }, watchLater };
   let playable = false;
   let rejectHide = false;
   let slow = false;
+  const failHeroes = new Set();
+  const failedHeroes = new Set();
   const mutations = [];
   const streams = [];
   await page.clock.install({ time: before });
@@ -62,9 +74,18 @@ async function exercise(viewport) {
     const url = new URL(request.url());
     const path = url.pathname;
     const send = (json) => route.fulfill({ json });
+    if (url.hostname === 'image.tmdb.org') {
+      if (failHeroes.has(path)) {
+        failedHeroes.add(path);
+        return route.fulfill({ status: 200, contentType: 'image/jpeg', body: 'invalid image' });
+      }
+      if (path.endsWith('/missing.jpg')) return route.fulfill({ status: 404 });
+      return route.fulfill({ contentType: 'image/svg+xml',
+        body: '<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8"/></svg>' });
+    }
     if (url.origin !== origin) return route.abort();
-    if (path === '/' || path.startsWith('/assets/')) {
-      const file = path === '/' ? 'index.html' : path.slice(1);
+    if (request.resourceType() === 'document' || path.startsWith('/assets/')) {
+      const file = path.startsWith('/assets/') ? path.slice(1) : 'index.html';
       return route.fulfill({ path: fileURLToPath(new URL(file, dist)) });
     }
     if (path === '/v1/health') return send({
@@ -80,14 +101,20 @@ async function exercise(viewport) {
         ? [...library.hiddenContinueWatching, key] : library.hiddenContinueWatching.filter((value) => value !== key);
       return send(library);
     }
-    if (path.startsWith('/api/tmdb/trending/')) return send({ results: path.includes('/tv/') ? [drama, fallback] : [] });
+    if (path.startsWith('/api/tmdb/search/')) return send({ results: path.endsWith('/tv') ? [noArt] : [] });
+    if (path.startsWith('/api/tmdb/watch/providers/')) return send({ results: [{
+      provider_id: 8, provider_name: 'Test Service', display_priorities: { US: 1 }, logo_path: '/service.jpg',
+    }] });
+    if (path.startsWith('/api/tmdb/discover/')) return send({ results: [...artwork, drama] });
+    if (path.startsWith('/api/tmdb/trending/')) return send({ results: path.includes('/tv/')
+      ? [...artwork, drama, fallback] : [wideOnly, noArt] });
     if (path.endsWith('/recommendations')) {
       if (slow) return new Promise((resolve) => setTimeout(resolve, 1800)).then(() => send({ results: [pick, similar, drama] }));
-      return send({ results: [pick, similar, drama] });
+      return send({ results: [wideOnly, broken, pick, similar, drama] });
     }
     if (path.endsWith('/similar')) return send({ results: [pick] });
     const title = /^\/api\/tmdb\/tv\/(\d+)$/.exec(path);
-    if (title) return send(catalog.find((show) => show.id === Number(title[1])));
+    if (title) return send([...catalog, ...artwork].find((show) => show.id === Number(title[1])));
     if (path.endsWith('/season/3')) {
       const count = path.includes('/tv/1/') ? 2 : 1;
       const episodes = Array.from({ length: count + 1 }, (_, i) => ({
@@ -115,6 +142,17 @@ async function exercise(viewport) {
     await hero.locator('[aria-live]').getByText(/Today at 10:00/).waitFor();
     await hero.locator('[aria-live]').getByText(/In 15 min/).waitFor();
     await continueLink.waitFor();
+    await continueLink.getByRole('heading', { name: 'North Shore' }).waitFor();
+    const savedRow = page.locator('section').filter({ has: page.getByRole('heading', { name: 'Watch Later' }) });
+    await savedRow.getByRole('link', { name: 'Poster Only' }).scrollIntoViewIfNeeded();
+    await page.locator('#series').scrollIntoViewIfNeeded();
+    await page.locator('#series a[aria-label="Poster Only"]').waitFor();
+    assert.equal(await page.getByText('No image found').count(), 0);
+    assert.equal(await page.locator('#movies').count(), 0);
+    await page.locator('a[aria-label*="Broken Artwork"]').first().waitFor({ state: 'detached' });
+    assert.equal(await page.locator('a[aria-label*="No Artwork"], a[aria-label="So You Think"]').count(), 0);
+    assert.equal(await savedRow.getByRole('link').count(), 1);
+    await page.evaluate(() => window.scrollTo(0, 0));
     const resume = page.getByRole('link', { name: /^Continue Game Night/ });
     assert.match(await resume.getAttribute('href'), /season=3&episode=5/);
     await resume.getByText(/E6–7 · Today at 10:00 SAST/).waitFor();
@@ -204,6 +242,54 @@ async function exercise(viewport) {
     await page.getByRole('heading', { name: 'Because you watched Game Night' }).waitFor();
     assert.equal(await page.locator('h1').first().innerText(), 'Severance');
     assert.equal(await page.getByText('Picked for you', { exact: true }).count(), 0);
+
+    // Fail the only release and the held recommendation. Their smaller
+    // images are still usable. Pick another hero without retrying either.
+    slow = false;
+    library.hiddenContinueWatching = ['tv:2'];
+    failHeroes.add('/t/p/w1280/test-1.jpg');
+    failHeroes.add('/t/p/w1280/test-4.jpg');
+    await page.evaluate(() => localStorage.setItem('cubo.featured.v2', JSON.stringify({
+      history: [], holds: { home: { key: 'tv:4', until: Number.MAX_SAFE_INTEGER } },
+    })));
+    await page.reload();
+    await page.getByRole('heading', { level: 1, name: 'Paradise' }).waitFor();
+    await resume.waitFor();
+    assert.deepEqual(failedHeroes, failHeroes);
+    assert.equal(await hero.count(), 0);
+
+    // With no usable art, omit the section. Older valid posters must
+    // fill empty slots before the Watch Later limit is applied.
+    const extras = Array.from({ length: 8 }, (_, i) => ({
+      ...watchLater.at(-1), key: `tv:${90 + i}`, mediaId: 90 + i, title: `Saved ${i}`,
+    }));
+    library.watchLater = [...watchLater, ...extras];
+    await page.reload();
+    await savedRow.scrollIntoViewIfNeeded();
+    await savedRow.getByRole('link', { name: 'Saved 6' }).waitFor();
+    assert.equal(await savedRow.getByRole('link').count(), 8);
+    library.watchLater = watchLater.slice(0, 2);
+    await page.reload();
+    await resume.waitFor();
+    assert.equal(await savedRow.count(), 0);
+
+    await page.goto(`${origin}/tv-shows`);
+    await page.locator('a[aria-label="Poster Only"]').scrollIntoViewIfNeeded();
+    await page.getByRole('link', { name: 'Poster Only' }).waitFor();
+    assert.equal(await page.getByText('No image found').count(), 0);
+    await page.goto(`${origin}/services/8`);
+    const ranked = page.getByRole('region', { name: 'Ranked' });
+    await ranked.scrollIntoViewIfNeeded();
+    await ranked.getByRole('link', { name: '1. Poster Only' }).waitFor();
+    const recent = page.getByRole('region', { name: 'New on Test Service' });
+    await recent.getByRole('link', { name: /^So You Think/ }).waitFor();
+    assert.equal(await recent.getByRole('link', { name: /^Poster Only/ }).count(), 0);
+
+    await page.goto(`${origin}/library`);
+    await page.getByRole('link', { name: 'No Artwork', exact: true }).first().waitFor();
+    await page.goto(`${origin}/search?q=No%20Artwork`);
+    await page.getByRole('link', { name: 'No Artwork', exact: true }).waitFor();
+    assert.deepEqual(library.history, saved);
     assert.deepEqual(errors, []);
     console.log(`Home passed at ${viewport.width}×${viewport.height}`);
   } catch (error) {

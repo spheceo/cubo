@@ -10,13 +10,16 @@ import { tmdbQueries } from './queries';
 import { useReadyEpisodes } from './use-ready-episodes';
 import { canCheckRelease, dateOffset, releaseCard, releaseFor, releaseTarget } from './episode-releases';
 import { useBroadcastTimes, useReleaseClock } from './use-release-clock';
+import type { BrowseArtwork } from './use-browse-artwork';
 
-export function useContinueWatching(mediaType?: LibraryItem['mediaType']) {
+export function useContinueWatching(mediaType?: LibraryItem['mediaType'], hasBackdrop?: BrowseArtwork['hasBackdrop']) {
   const { library, connection } = useCore();
   const { now, clock, today } = useReleaseClock(connection?.timeZone);
-  const candidates = useMemo(() => continueWatchingCandidates(
-    library?.history, mediaType, library?.hiddenContinueWatching,
-  ), [library, mediaType]);
+  const candidates = useMemo(() => {
+    // Group first so a missing picture cannot revive an earlier episode.
+    const titles = continueWatchingCandidates(library?.history, mediaType, library?.hiddenContinueWatching);
+    return hasBackdrop ? titles.filter(hasBackdrop) : titles;
+  }, [library, mediaType, hasBackdrop]);
   const resumeShows = candidates.filter((item) => !completedNearEnd(item))
     .slice(0, CONTINUE_WATCHING_LIMIT).filter((item) => item.mediaType === 'tv');
   // Keep the Home request burst bounded even with years of saved history.

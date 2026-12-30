@@ -220,6 +220,7 @@ function ContinueWatchingCard({
   removing: boolean;
 }) {
   const [confirming, setConfirming] = useState(false);
+  const [failedLogo, setFailedLogo] = useState<string>();
 
   const { item } = entry;
   const backdrop = backdropUrl(item.backdropPath, 'w780');
@@ -270,10 +271,11 @@ function ContinueWatchingCard({
           </span>
         ) : null}
         <div className="absolute inset-x-0 bottom-0 p-4">
-          {logo ? (
+          {logo && logo !== failedLogo ? (
             <img
               src={logo}
               alt={title}
+              onError={() => setFailedLogo(logo)}
               className="max-h-20 max-w-[72%] object-contain object-left-bottom"
             />
           ) : (
