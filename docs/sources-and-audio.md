@@ -89,7 +89,8 @@ languages have no separate dub option.
   are present. Otherwise it looks for another source. Keep the old session
   and heartbeat until the new session confirms the requested track and,
   for HLS with a measured lead, has media at the playhead. Carry over the
-  current position, pause, mute and volume. After 20 seconds or on failure,
+  current position, pause, mute and volume. Reselecting the playing language
+  cancels a pending switch. On cancellation, failure or a 20-second timeout,
   keep the current session and leave the preference unchanged.
 - Caption defaults follow the selected dialogue. See
   [player controls](player-and-library.md#controls) for preferences and

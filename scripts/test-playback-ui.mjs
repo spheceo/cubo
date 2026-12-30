@@ -154,6 +154,8 @@ async function run(browser, binary, scenario) {
   const sockets = new Set();
   const relays = new Map();
   const selected = [], errors = [], waits = [], prefetch = [], returnRequests = [];
+  let releaseSwitch;
+  const pendingSwitch = new Promise((resolve) => { releaseSwitch = resolve; });
   let opened, first, stalled, lastPosition = 0, ended = false, held = false, peak = 0;
   const episodeEnds = [];
   let firstEnd, nextStart, transitionSeconds, lastSession;
@@ -352,6 +354,7 @@ async function run(browser, binary, scenario) {
         assert(file, 'Unknown local fixture');
         if (scenario === 'audio-race' && file !== primary) await wait(750);
         const response = await route.fetch({ postData: local(file, body) });
+        if (scenario === 'audio-cancel' && p === '/v1/sessions' && file !== primary) await pendingSwitch;
         if (returning) returnRequests.push({ path: p, file, at: body.resumeSeconds });
         if (body.nextForSession) prefetch.push(response.status());
         if (handoff && p === '/v1/sessions' && response.ok()) lastSession = (await response.json()).id;
@@ -389,7 +392,7 @@ async function run(browser, binary, scenario) {
     if (returning) await page.getByRole('link', { name: /^Continue Lab/ }).click({ timeout: 5000 });
     else await page.goto(core + watch, { waitUntil: 'domcontentloaded' });
     if (audio) {
-      await checkAudio(page, scenario, selected);
+      await checkAudio(page, scenario, selected, releaseSwitch);
       assert.deepEqual(errors, []);
       assert((await api('/v1/cache')).usedBytes <= 1024 * mib);
       return;
@@ -467,6 +470,7 @@ async function run(browser, binary, scenario) {
       assert(bytes <= durable, 'Temporary episode data was not released');
     }
   } finally {
+    releaseSwitch();
     if (!page.isClosed()) await page.close();
     for (const server of relays.values()) server.close();
     for (const socket of sockets) socket.destroy();

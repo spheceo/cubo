@@ -2026,7 +2026,8 @@ export function VideoPlayer({
                     activeAudio={activeAudio}
                     onPickAudio={(value) => {
                       setSettingsOpen(false);
-                      if (value !== activeAudio) onPickAudio?.(value);
+                      // Picking the playing language can cancel a pending switch.
+                      onPickAudio?.(value);
                     }}
                   />
                 </div>

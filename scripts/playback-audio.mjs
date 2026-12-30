@@ -17,6 +17,7 @@ export const audioScenarios = {
   'audio-tracks': [dual],
   'audio-convert': [hevc],
   'audio-sources': [native, dubbed],
+  'audio-cancel': [native, dubbed],
   'audio-reject': [native, misleading],
   'audio-fallback': [misleading],
   'audio-missing': [native],
@@ -94,7 +95,7 @@ async function checkTone(page, expected) {
   }, expected, { timeout: 15000 });
 }
 
-export async function checkAudio(page, scenario, selected) {
+export async function checkAudio(page, scenario, selected, releaseSwitch) {
   page.setDefaultTimeout(12000);
   const video = page.locator('video');
   const time = () => video.evaluate((v) => v.currentTime);
@@ -126,6 +127,23 @@ export async function checkAudio(page, scenario, selected) {
       if (scenario === 'audio-fallback' || scenario === 'audio-missing') {
         await page.getByText(/English audio unavailable. Playing in Japanese/).waitFor();
         assert.equal(await page.evaluate(() => localStorage.getItem('cubo.audio.default.v1')), 'dub');
+      } else if (scenario === 'audio-cancel') {
+        const pending = page.waitForRequest((req) => req.method() === 'POST' && req.url().endsWith('/v1/sessions'));
+        const before = await change('Japanese', 'English');
+        await pending;
+        const notice = page.getByText(/Switching to English audio/);
+        await notice.waitFor();
+        await page.getByRole('button', { name: /^Japanese/ }).waitFor({ state: 'detached' });
+        await change('Japanese', 'Japanese');
+        await notice.waitFor({ state: 'hidden' });
+        const closed = page.waitForResponse((res) =>
+          res.request().method() === 'DELETE' && res.url().includes('/v1/sessions/'));
+        releaseSwitch();
+        assert((await closed).ok(), 'The cancelled session was not released');
+        await checkTone(page, 440);
+        assert((await time()) >= before);
+        assert.equal(selected.length, 1);
+        assert.equal(await page.evaluate(() => localStorage.getItem('cubo.audio.v1')), null);
       } else if (scenario === 'audio-reject') {
         const before = await change('Japanese', 'English');
         await page.getByText(/Keeping the current audio/).waitFor();
