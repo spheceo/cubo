@@ -169,6 +169,23 @@ export function isNonSpeechCue(text: string): boolean {
   return text.split('\n').some((line) => SUBTITLER_CREDIT.test(line));
 }
 
+/** Unlabelled signs-only files can match the release exactly. Only replace
+ * a sparse track if there is a convincing full-length alternative in the
+ * same language. A quiet film without that evidence keeps its captions. */
+export function sparseCaptions(count: number, duration: number): boolean {
+  return duration >= 20 * 60 && count < duration / 60;
+}
+
+export function fullCaptionAlternatives<T extends { cues: { end: number }[] }>(tracks: T[], duration: number): T[] {
+  if (!tracks.some(({ cues }) => sparseCaptions(cues.length, duration))) return tracks;
+  const full = tracks.find(({ cues }) => {
+    const end = cues.at(-1)?.end ?? 0;
+    return cues.length >= Math.max(100, duration / 20) && end >= duration * 0.65 && end <= duration + 180;
+  });
+  if (!full) return tracks;
+  return tracks.filter(({ cues }) => !sparseCaptions(cues.length, duration) || cues.length * 5 > full.cues.length);
+}
+
 function validFps(fps: number | null | undefined): fps is number {
   return typeof fps === 'number' && Number.isFinite(fps) && fps > 0;
 }

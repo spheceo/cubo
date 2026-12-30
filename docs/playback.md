@@ -239,6 +239,13 @@ A refused append shrinks the byte budget to cope with decoder limits.
 
 ## Decode failures and re-encoding
 
+For non-English titles on browsers without HEVC support, the audio
+selector may include one HEVC source for conversion to H.264. Limit
+this to 720p or 1080p SDR releases. Try up to two healthy compatible
+dub candidates first. With original audio, only add a converter when
+no compatible original is available. Prefetch uses the same eligibility
+rules. See [audio selection](sources-and-audio.md#original-audio-or-english-dub).
+
 Some files carry video the browser cannot decode although the codec is
 supported (Apple's hardware decoder rejects frames in BBC 50 fps WEB-DLs;
 interlaced HDTV captures never decode). A decode error (video element
@@ -309,7 +316,15 @@ arrives and cancels stale reads on seek. See the Matroska
 and [element definitions](https://www.matroska.org/technical/elements.html).
 Text uses the file timeline and needs no speech alignment.
 
-External tracks use release hints and FPS information. The authenticated
+External tracks use release hints and FPS information. Exclude explicit
+forced or signs-only tracks and mismatched episodes. Even an exact file
+match may contain only a few translated signs. For titles at least 20
+minutes long, replace tracks with fewer than one cue per minute only
+when a same-language alternative has at least five times as many cues,
+at least 100 cues and three per minute, and ends between 65% of the
+runtime and three minutes past it.
+
+The authenticated
 `POST /v1/sessions/{id}/subtitle-sync` compares candidates to buffered
 audio from the selected track using voice detection and cross-correlation.
 Require at least 24 seconds and five cues. Shifts beyond two seconds need

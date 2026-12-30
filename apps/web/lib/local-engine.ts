@@ -590,6 +590,8 @@ export interface SessionAudioTrack {
   codec?: string | null;
   language?: string | null;
   default: boolean;
+  /** Commentary or audio description. Older Cores may omit this flag. */
+  auxiliary?: boolean;
 }
 
 export interface PlaybackSessionStatus {
@@ -626,7 +628,7 @@ export interface PlaybackSessionStatus {
   /** The file's audio tracks and the one playing (older Cores omit both). */
   audioTracks?: SessionAudioTrack[];
   audioIndex?: number;
-  embeddedSubtitles?: { number: number; language: string; hearingImpaired: boolean }[];
+  embeddedSubtitles?: { number: number; language: string; hearingImpaired: boolean; dub?: boolean }[];
   /** Core re-encodes the picture instead of copying it (older Cores omit). */
   videoTranscode?: boolean;
   timeline: {
@@ -666,6 +668,8 @@ export async function createSession(
     hevc: boolean;
     /** ISO 639-1 audio language to play: the original, or "en" for a dub. */
     audioLanguage?: string | null;
+    /** Preferred fallback if a requested dub is missing. */
+    originalLanguage?: string | null;
     /** Re-encode the picture: the browser failed to decode this source. */
     transcodeVideo?: boolean;
   },
@@ -696,6 +700,7 @@ export async function prefetchSource(
     hevc: boolean;
     /** Where playback would go on: that part is warmed, not the opening. */
     resumeSeconds?: number;
+    transcodeVideo?: boolean;
     nextForSession?: string;
   },
 ): Promise<boolean> {

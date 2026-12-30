@@ -159,6 +159,8 @@ export function VideoPlayer({
   onResyncSubtitles,
   videoFps = null,
   initialTime = 0,
+  startPaused = false,
+  soundRef,
   onPlaybackProgress,
   onSeekIntent,
   onPlaying,
@@ -245,6 +247,10 @@ export function VideoPlayer({
   onResyncSubtitles?: () => void;
   videoFps?: number | null;
   initialTime?: number;
+  /** Carry an explicit pause through an audio track change. */
+  startPaused?: boolean;
+  /** Keep the viewer's volume and mute across replacement sessions. */
+  soundRef: MutableRefObject<{ volume: number; muted: boolean }>;
   captionColor?: CaptionColor;
   onPickCaptionColor: (color: CaptionColor) => void;
   onPlaybackProgress: (
@@ -307,8 +313,8 @@ export function VideoPlayer({
   /** The session hls.js buffer sizing; null for direct play. */
   const bufferSizingRef = useRef<(() => BufferSizing) | null>(null);
   /** False only when the viewer hit pause — browsers pausing a hidden tab
-   *  must not stick. A new source starts unpaused. */
-  const userPaused = useRef(false);
+   *  must not stick. An audio switch preserves an explicit pause. */
+  const userPaused = useRef(startPaused);
   /** Bumps to cancel an in-flight hidden-tab play() retry loop. */
   const playGeneration = useRef(0);
   /** Prevent a teardown/attach pause from immediately restarting playback. */
@@ -365,7 +371,7 @@ export function VideoPlayer({
   const [playing, setPlaying] = useState(false);
   const [waiting, setWaiting] = useState(true);
   const [blocked, setBlocked] = useState(false);
-  const [heldPaused, setHeldPaused] = useState(false);
+  const [heldPaused, setHeldPaused] = useState(startPaused);
   const [atEnd, setAtEnd] = useState(false);
   /** Absolute time the viewer asked for. Held until the source can actually
    *  sit there, so the needle does not snap back to the converted window. */
@@ -374,12 +380,12 @@ export function VideoPlayer({
   /** One currentTime write per held seek — never a servo. */
   const pendingSeekKickedRef = useRef(false);
   /** Viewer mute, as opposed to the autoplay-policy mute. */
-  const userMutedRef = useRef(false);
+  const userMutedRef = useRef(soundRef.current.muted);
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(0);
   const [bufferedRanges, setBufferedRanges] = useState<BufferedRange[]>([]);
-  const [volume, setVolume] = useState(1);
-  const [muted, setMuted] = useState(false);
+  const [volume, setVolume] = useState(soundRef.current.volume);
+  const [muted, setMuted] = useState(soundRef.current.muted);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [fullscreen, setFullscreen] = useState(() => Boolean(document.fullscreenElement));
   const [controlsVisible, setControlsVisible] = useState(true);
@@ -722,13 +728,13 @@ export function VideoPlayer({
     setBufferedRanges([]);
     setWaiting(true);
     setBlocked(false);
-    markUserPaused(false);
+    markUserPaused(startPaused);
     pendingSeekRef.current = null;
     pendingSeekKickedRef.current = false;
     setPendingSeek(null);
     playedSinceSeek.current = false;
     stallRef.current = null;
-  }, [src, hls, durationHint, markUserPaused]);
+  }, [src, hls, durationHint, markUserPaused, startPaused]);
 
   // Mid-playback buffering, for diagnostics: a wait that begins while the
   // source was playing normally. Startup loads, seeks and pauses are not
@@ -757,6 +763,13 @@ export function VideoPlayer({
       onStallRef.current?.({ positionSeconds: stall.position, durationMs, buffer: stall.buffer });
     }
   }, [waiting, pendingSeek, heldPaused]);
+
+  useEffect(() => {
+    const video = videoRef.current;
+    if (!video) return;
+    video.muted = soundRef.current.muted;
+    if (video.volume !== soundRef.current.volume) video.volume = soundRef.current.volume;
+  }, [soundRef]);
 
   useEffect(() => {
     const video = videoRef.current;
@@ -1486,7 +1499,7 @@ export function VideoPlayer({
       ) : null}
       <video
         ref={videoRef}
-        autoPlay
+        autoPlay={!startPaused}
         playsInline
         preload="auto"
         crossOrigin="anonymous"
@@ -1586,7 +1599,7 @@ export function VideoPlayer({
           // seek is safe here. HLS resume is handled once by the playlist
           // loader — reacting to growing durations here caused playback to
           // suddenly jump forward mid-watch.
-          if (!hls && !initialSeekApplied.current && initialTime > 5 && fullDuration > initialTime) {
+          if (!hls && !initialSeekApplied.current && initialTime > 0 && fullDuration > initialTime) {
             initialSeekApplied.current = true;
             holdSeek(initialTime);
             // Direct MP4/WebM seeks initiate HTTP range reads. Waiting for
@@ -1598,6 +1611,7 @@ export function VideoPlayer({
           }
         }}
         onVolumeChange={(event) => {
+          soundRef.current = { volume: event.currentTarget.volume, muted: userMutedRef.current };
           setVolume(event.currentTarget.volume);
           setMuted(event.currentTarget.muted);
         }}

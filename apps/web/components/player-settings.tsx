@@ -421,7 +421,7 @@ export function PlayerSettings({
                 <span>Audio</span>
                 <span className="flex min-w-0 items-center gap-1 text-white/45">
                   <span className="truncate">
-                    {audioOptions.find((option) => option.value === activeAudio)?.label ?? ''}
+                    {audioOptions.find((option) => option.value === activeAudio)?.label ?? 'Unverified'}
                   </span>
                   <IoChevronForward size={14} className="shrink-0" />
                 </span>

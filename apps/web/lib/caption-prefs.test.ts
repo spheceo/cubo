@@ -1,6 +1,15 @@
 import { strict as assert } from 'node:assert';
 import { test } from 'node:test';
-import { defaultSubtitleId, preferredSubtitleId, type CaptionPrefs } from './caption-prefs';
+import { defaultSubtitleId, preferredSubtitleId, rankEmbeddedCaptions, type CaptionPrefs } from './caption-prefs';
+
+test('switching dialogue changes the preferred caption script, preserving full text ahead of SDH', () => {
+  const dubbed = { language: 'en', dub: true, hearingImpaired: false };
+  const sdh = { language: 'en', dub: false, hearingImpaired: true };
+  const translated = { ...sdh, hearingImpaired: false };
+  assert.equal(rankEmbeddedCaptions([dubbed, sdh], null)[0], sdh);
+  assert.equal(rankEmbeddedCaptions([dubbed, sdh, translated], null)[0], translated);
+  assert.equal(rankEmbeddedCaptions([translated, sdh, dubbed], 'en')[0], dubbed);
+});
 
 const prefs = (language: string | null): CaptionPrefs => ({ enabled: true, language, size: 'medium', color: 'white' });
 const tracks = ['ar', 'bg', 'cs', 'da', 'de', 'el', 'eng', 'es'].map((language) => ({ id: language, language }));

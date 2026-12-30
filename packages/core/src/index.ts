@@ -398,7 +398,46 @@ type SubtitleRaw = {
   movieReleaseName?: string;
   subtitleFileName?: string;
   fpsMilli?: number;
+  season?: number;
+  episode?: number;
 };
+
+/** A catalogue can return files from sibling episodes. Trust a specific
+ * filename over a pack title. An unnumbered file or a range is inconclusive. */
+export function matchesEpisode(
+  filename: string | null | undefined,
+  title: string,
+  episode?: { season: number; episode: number } | null,
+): boolean {
+  if (!episode) return true;
+  for (const name of [filename?.split(/[/\\]/).pop(), title.split('\n')[0]]) {
+    if (!name) continue;
+    const matches = [...name.matchAll(/(?:^|[^a-z0-9])(?:s(\d{1,3})[ ._-]*e(\d{1,4})|(\d{1,2})x(\d{1,3}))(?!\d)/gi)];
+    if (!matches.length) continue;
+    const [match] = matches;
+    const rest = name.slice(match.index! + match[0].length);
+    if (matches.length > 1 || /^(?:[ ._-]*e\d+|\s*[-–+&]\s*\d{1,3}(?![a-z0-9]))/i.test(rest)) return true;
+    return Number(match[1] ?? match[3]) === episode.season && Number(match[2] ?? match[4]) === episode.episode;
+  }
+  return true;
+}
+
+/** Some providers append "forced" directly to a release group. These
+ * tracks cover signs or short foreign passages only. Match release tags
+ * and suffixes so a movie title like "Forced Entry" stays eligible. */
+function partialCaptions(value?: string): boolean {
+  if (!value) return false;
+  const name = value.replace(/\.(?:srt|vtt|ass|ssa)(?:\.gz)?$/i, '').replace(/[\W_]+/g, ' ').trim();
+  return /\b(?:forced(?: only| subs?| subtitles?)?|foreign parts(?: only)?|signs(?: (?:and )?songs| only))$/i.test(name)
+    || /\b(?:s\d+e\d+|\d{3,4}p|webrip|bluray)\b.+forced$/i.test(name);
+}
+
+function subtitleForEpisode(track: SubtitleRaw, season?: number, episode?: number): boolean {
+  if (season != null && track.season != null && track.season > 0 && Number(track.season) !== season) return false;
+  if (episode != null && track.episode != null && track.episode > 0 && Number(track.episode) !== episode) return false;
+  return season == null || episode == null
+    || matchesEpisode(track.subtitleFileName, track.movieReleaseName ?? '', { season, episode });
+}
 
 // ---------------------------------------------------------------------------
 // Cinemeta — Stremio's public, keyless metadata service. Used as the default
@@ -1131,6 +1170,8 @@ export function createClient(config?: CuboClientConfig): CuboClient {
         );
         return (data.subtitles ?? [])
           .filter((track) => track.id && track.url && track.lang)
+          .filter((track) => !partialCaptions(track.movieReleaseName) && !partialCaptions(track.subtitleFileName))
+          .filter((track) => mediaType !== 'tv' || subtitleForEpisode(track, season, episode))
           .map((track) => ({
             id: track.id as string,
             url: track.url as string,

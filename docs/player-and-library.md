@@ -92,16 +92,25 @@
 
 - The top bar reads the title, then "S1 E4 · Episode name" for an episode
   or the release year for a movie.
-
+- Core → Playback saves the default audio language for this browser.
+  Playback settings → Audio can switch between the original and English
+  where a second track or a likely alternative exists. The active value
+  reflects Core's selected dialogue. See [source selection](sources-and-audio.md#original-audio-or-english-dub).
+- Non-English audio enables English captions when available, respecting
+  a saved caption language and a title's explicit captions-off setting.
+  Switching to an English dub uses the viewer's regular caption preference.
 - The captions button and the Subtitles settings row only show when the
   title has subtitle tracks.
 - Prefer full dialogue in the chosen language from the playing Matroska
-  file, with regular text ahead of hearing-impaired text. Ignore forced,
+  file. Prefer a translation with the original audio and a matching dub
+  transcript with dubbed audio. Within each group, prefer regular text
+  over hearing-impaired text. Ignore forced,
   signs-only, commentary, disabled and unsupported tracks. The supported
   embedded formats are UTF-8 text, ASS and SSA. A scene without dialogue
   is valid. If the data is unavailable after retries, try another track in
   that language, including delayed external results.
-- External subtitles are ranked per language by file hash, release group,
+- Merge external matches for the file and the episode, retaining alternatives
+  in each language. Rank them by file hash, release group,
   release type and frame rate. Retry alternatives when a download fails
   or contains no usable cues. Keep English and the saved language in the
   menu even when limiting external languages to 18. Turning captions on

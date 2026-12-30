@@ -80,6 +80,18 @@ export function captionLanguage(language: string): string {
 
 type CaptionTrack = { id: string; language: string };
 
+/** For a given language prefer captions written for the dialogue on screen.
+ * A full SDH translation beats a transcript of a different soundtrack. */
+export function rankEmbeddedCaptions<T extends { language: string; hearingImpaired: boolean; dub?: boolean }>(
+  tracks: T[],
+  dubLanguage: string | null,
+): T[] {
+  const priority = (track: T) =>
+    Number(Boolean(track.dub) !== (captionLanguage(track.language) === dubLanguage)) * 2
+    + Number(track.hearingImpaired);
+  return [...tracks].sort((a, b) => priority(a) - priority(b));
+}
+
 function matchingTrack(tracks: CaptionTrack[], language: string | null): CaptionTrack | undefined {
   const wanted = language ? captionLanguage(language) : null;
   return tracks.find((track) => captionLanguage(track.language) === wanted)

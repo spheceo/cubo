@@ -19,6 +19,9 @@ pub struct TextTrack {
     pub number: u32,
     pub language: String,
     pub hearing_impaired: bool,
+    /// These cues transcribe the dubbed dialogue, which often differs
+    /// from the translation of the original dialogue in the same file.
+    pub dub: bool,
     ass: bool,
 }
 
@@ -33,6 +36,7 @@ impl TextTrack {
         let mut language = "eng";
         let mut bcp47 = None;
         let mut hearing_impaired = false;
+        let mut dub = false;
         for field in children(entry) {
             let (id, value) = field.ok()?;
             let tag = || {
@@ -60,7 +64,12 @@ impl TextTrack {
                     {
                         return None;
                     }
-                    hearing_impaired |= words.contains(&"sdh") || name.contains("hearing impaired");
+                    hearing_impaired |= words.contains(&"sdh")
+                        || words.contains(&"cc")
+                        || name.contains("hearing impaired");
+                    dub |= words
+                        .iter()
+                        .any(|word| matches!(*word, "dub" | "dubbed" | "dubtitles"));
                 }
                 _ => {}
             }
@@ -76,6 +85,7 @@ impl TextTrack {
             number,
             language,
             hearing_impaired,
+            dub,
             ass,
         })
     }

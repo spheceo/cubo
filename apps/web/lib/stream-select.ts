@@ -3,8 +3,10 @@
  * playback pipeline (see docs/playback.md): direct-play files outrank remux-needing
  * files within a quality tier so the ffmpeg converter stays a fallback.
  */
-import type { Stream } from '@cubo/core';
+import { matchesEpisode, type Stream } from '@cubo/core';
 import { isBrowserPlayableStream, isPlayableStream } from './media-compatibility';
+
+export { matchesEpisode };
 
 // 4K rarely plays smoothly over a torrent bridge, so 1080p leads the order.
 const QUALITY_RANK: Record<string, number> = {
@@ -22,7 +24,7 @@ const AUDIO_LANGUAGE_HINTS: [string, RegExp][] = [
   ['it', /\b(?:ita|italian)\b/i],
   ['pt', /\b(?:por|portuguese|brazilian)\b/i],
   ['ru', /\b(?:rus|russian)\b/i],
-  ['ja', /\b(?:jpn|japanese)\b/i],
+  ['ja', /\b(?:jpn|jap|japanese)\b/i],
   ['ko', /\b(?:kor|korean)\b/i],
   ['hi', /\b(?:hin|hindi)\b/i],
   ['zh', /\b(?:chi|zho|chinese|mandarin)\b/i],
@@ -37,7 +39,7 @@ const DUAL_AUDIO_RE = /\b(?:multi|dual(?:[ ._-]?au(?:dio)?)?)\b/i;
  *  "Sub (Rus Eng)", "Eng Subs". Removed before looking for a dub's
  *  language in the release name. */
 const SUBTITLE_MENTION_RE =
-  /\b(?:en|eng|english)[ ._-]?subs?\b|\bm?subs?[ ._-]*(?:\([^)\n]*\)|(?:en|eng|english)\b)/gi;
+  /\b(?:en|eng|english|multi)[ ._-]*(?:subs?|subtitles?|captions?|cc|sdh)\b|\bm?sub(?:title)?s?[ ._:-]*(?:\([^)\n]*\)|(?:en|eng|english)\b)|\b(?:msubs?|esubs?)\b/gi;
 /** Named dubs (DUBLADO = Portuguese dubbed, etc.). Checked before flags —
  *  Torrentio often stamps 🇬🇧 on a dub because English subs are present. */
 const DUBBED_AUDIO_RE = /\b(?:dublado|dublada|dublagem|dubbed|dubbing)\b/i;
@@ -213,16 +215,20 @@ function dubLanguageRank(hint: string, spoken: string, dub: string, original: st
   const dubHint = AUDIO_LANGUAGE_HINTS.find(([code]) => code === dub)?.[1];
   if (dubHint?.test(spoken)) return 0;
 
-  const dual = DUAL_AUDIO_RE.test(hint);
+  const dual = DUAL_AUDIO_RE.test(spoken);
   const originalHint = AUDIO_LANGUAGE_HINTS.find(([code]) => code === original)?.[1];
   // "German" alone in the name: the original track only, whatever flags
   // Torrentio adds for bundled subtitles.
   if (!dual && originalHint?.test(spoken)) return 3;
   const flags = flaggedLanguages(hint);
   const subtitlesExplainFlag = spoken !== hint;
+  const otherFlags = [...flags].some((code) => code !== dub && code !== original);
+  // Two tracks, one original language and no competing language named:
+  // frequently the only clue to a real dub. A long list of country flags
+  // alone usually describes the captions.
   if (flags.has(dub) && !subtitlesExplainFlag) return 1;
-  if ([...flags].some((code) => code !== dub && code !== original)) return 3;
-  if (dual) return 2;
+  if (otherFlags) return 3;
+  if (dual) return original && (flags.has(original) || originalHint?.test(spoken)) ? 1 : 2;
   if (DUBBED_AUDIO_RE.test(hint)) return 1;
   return 3;
 }
@@ -233,8 +239,9 @@ function audioLanguageRank(stream: Stream, target: AudioTarget): number {
   const hint = release.replace(CJK_DUAL_CAPTION_RE, '$1 ');
   if ((CJK_CAPTION_RE.test(release) || hint !== release) && !SOFT_SUB_RE.test(release)) return 3;
   if (target !== null && typeof target === 'object') {
-    const spoken = hint.replace(SUBTITLE_MENTION_RE, ' ');
-    return dubLanguageRank(release, spoken, target.dub.toLowerCase(), target.original?.toLowerCase() ?? null);
+    const normalized = hint.replaceAll('_', ' ');
+    const spoken = normalized.replace(SUBTITLE_MENTION_RE, ' ');
+    return dubLanguageRank(normalized, spoken, target.dub.toLowerCase(), target.original?.toLowerCase() ?? null);
   }
   const nativeLanguage = target;
   if (DUBBED_AUDIO_RE.test(hint)) return 3;
@@ -427,7 +434,8 @@ export function rankPreviewStreams(
   episode?: EpisodeHint | null,
 ): Stream[] {
   const direct = streams.filter(
-    (stream) => isBrowserPlayableStream(stream) && isAutomaticSource(stream, nativeLanguage),
+    (stream) => matchesEpisode(stream.filename, stream.title, episode)
+      && isBrowserPlayableStream(stream) && isAutomaticSource(stream, nativeLanguage),
   );
   const goodQuality = direct.filter((stream) =>
     ['720p', '1080p'].includes(stream.quality?.toLowerCase() ?? ''),
@@ -468,12 +476,13 @@ export function rankFastPreviewStreams(
   nativeLanguage: AudioTarget = null,
   episode?: EpisodeHint | null,
 ): Stream[] {
-  const fast = streams.filter(
+  const matching = streams.filter((stream) => matchesEpisode(stream.filename, stream.title, episode));
+  const fast = matching.filter(
     (stream) => isPlayableStream(stream, true, false) && isAutomaticSource(stream, nativeLanguage),
   );
   const playable = fast.length > 0
     ? fast
-    : streams.filter(
+    : matching.filter(
         (stream) => isPlayableStream(stream, true, true) && isAutomaticSource(stream, nativeLanguage),
       );
   const goodQuality = playable.filter((stream) =>
@@ -524,7 +533,13 @@ export function playbackBackups(
   const index = sources.findIndex((source) => source.infoHash === activeHash);
   const ordered = index < 0 ? sources : [...sources.slice(index + 1), ...sources.slice(0, index)];
   return ordered.filter((source) => source.infoHash !== activeHash
-    && !failed.has(source.infoHash) && isAutomaticSource(source, audio));
+    && !failed.has(source.infoHash) && isPlaybackSource(source, audio));
+}
+
+/** English is a preference. Preserve a clean original as a fallback. */
+export function isPlaybackSource(stream: Stream, audio: AudioTarget): boolean {
+  return isAutomaticSource(stream, audio)
+    || (audio !== null && typeof audio === 'object' && isAutomaticSource(stream, audio.original));
 }
 
 /** Automatic playback needs the feature soundtrack and a proper flat-picture

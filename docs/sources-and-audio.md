@@ -26,7 +26,7 @@ a near-dead swarm. An episode's own remembered source still wins.
 ## Swarm health
 
 Seeder counts are stale tracker scrapes, so among usable swarms they only
-break ties. A near-dead one (under 5 seeders) ranks below every usable
+break ties. A near-dead one (under 12 seeders) ranks below every usable
 source of its quality tier, ahead of pack, size and direct-play preferences
 (`weakSwarmRank`): a 4-seeder single episode delivered 0.19 Mbps of the
 0.87 it needed while a 54-seeder pack sat lower in the list.
@@ -55,34 +55,48 @@ source of its quality tier, ahead of pack, size and direct-play preferences
 
 ## Original audio or English dub
 
-Titles not made in English ask once per title, before the first play,
-whether to watch the original (with English subtitles, the default) or an
-English dub. The prompt only appears when an English-audio source exists
-(`lib/audio-choice.ts`).
+Play goes straight to the episode or movie. Core → Playback sets the
+browser default to Original language (initial setting) or English when
+available. A successful manual switch overrides the default for that
+movie or series. Changing the default clears those overrides and preserves
+the viewer's caption settings. Old answers to the opening prompt no longer
+override the default. English originals and titles with unknown original
+languages have no separate dub option.
 
-- While listening to non-English audio, captions default to English where
-  available and respect a saved caption language or the title's captions-off
-  setting. If none of those languages is available, the viewer can still
-  choose from the available tracks.
-- The choice drives ranking (dub mode prefers named English audio such as
-  "GER-ENG", then 🇬🇧 flags that subtitles don't explain, then unlabelled
-  DUAL/MULTI releases) and is sent to Core as `audioLanguage`.
-- Core chooses the requested language first. Among matching tracks,
-  prefer regular dialogue over commentary and audio description, then
-  use the default disposition. When the requested language is absent,
-  prefer the default regular track. Subtitle sync follows the selected
-  audio stream for both direct and remuxed media.
-- In dub mode, a ready file without English is held back while the other
-  sources race. It only plays, with a notice, if none of them has English,
-  and it is never remembered as that episode's source.
-- MP4s whose chosen track is not the first audio track are remuxed.
-- The player's settings menu switches audio: the same file restarts when it
-  has both tracks (still Cubo's pick, so a starving source can be switched
-  away from), otherwise sources are re-ranked and raced from the current
-  position.
+- Watch, Home and next-episode prefetch share the target and source order.
+  Exclude clearly conflicting episode numbers in video and subtitle
+  metadata, including the actual filename Core selected. A range or an
+  unnumbered filename is inconclusive. Preview candidates use the same
+  episode check.
+- Treat language names, flags and dual-audio labels as hints. English
+  subtitle labels alone cannot qualify a file for a dub. Include clean
+  originals behind likely English files when opening a title. A manual
+  switch only accepts the requested dialogue.
+- Send `audioLanguage` and `originalLanguage` with the session. Core
+  prefers regular dialogue in the requested language, then the original,
+  then the default regular track. It normalizes regional codes and checks
+  the start of an audio track's title when the language tag is missing.
+  Commentary and audio descriptions cannot satisfy a dialogue request.
+  Remux when the chosen audio is not first or another track is marked
+  default, so the browser cannot substitute that track.
+- Check the audio stream Core actually selected. When the language differs,
+  keep racing for the requested dialogue for up to six seconds after an
+  acceptable fallback is ready. Prefer a tagged original to an untagged
+  fallback. Reject a known third language. Show a notice on fallback and
+  keep the saved choice and source affinity intact. An untagged original
+  can still play when no dub was requested.
+- Playback settings → Audio first tries the current file if both tracks
+  are present. Otherwise it looks for another source. Keep the old session
+  and heartbeat until the new session confirms the requested track and,
+  for HLS with a measured lead, has media at the playhead. Carry over the
+  current position, pause, mute and volume. After 20 seconds or on failure,
+  keep the current session and leave the preference unchanged.
+- Caption defaults follow the selected dialogue. See
+  [player controls](player-and-library.md#controls) for preferences and
+  [caption timing](playback.md#caption-timing) for sync and fallback.
 
-## Open work
+## Limits
 
-Release names and stream metadata cannot identify every signed video or
-described audio track. Original-language mode still needs checking on
-files whose tagged audio tracks omit the native language.
+Track metadata can be absent or incorrect. Language detection uses tags
+and track names and does not analyse the spoken words. Different releases
+can also have different edits at the same playback time.

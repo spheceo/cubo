@@ -43,6 +43,19 @@ async function checkClear(viewport) {
 
   await page.goto(origin + '/legal');
   await page.getByRole('button', { name: 'Core', exact: true }).click();
+  const playback = page.getByRole('tab', { name: 'Playback' });
+  await playback.click();
+  const original = page.getByRole('button', { name: /^Original language/ });
+  const english = page.getByRole('button', { name: /^English/ });
+  assert.equal(await original.getAttribute('aria-pressed'), 'true');
+  await english.click();
+  await page.getByRole('button', { name: 'Close', exact: true }).click();
+  await page.reload();
+  await page.getByRole('button', { name: 'Core', exact: true }).click();
+  await playback.click();
+  assert.equal(await english.getAttribute('aria-pressed'), 'true');
+  await original.click();
+  assert.equal(await original.getAttribute('aria-pressed'), 'true');
   await page.getByRole('tab', { name: 'Content cache' }).click();
   const panel = page.getByRole('tabpanel');
   const open = panel.getByRole('button', { name: 'Clear cache' });

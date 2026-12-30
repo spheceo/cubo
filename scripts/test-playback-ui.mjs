@@ -11,6 +11,7 @@ import { join } from 'node:path';
 import { setTimeout as wait } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright-core';
+import { audioScenarios, checkAudio, externalCaptionResponse, makeAudioFixture } from './playback-audio.mjs';
 
 const dist = new URL('../apps/web/dist/', import.meta.url);
 const mib = 1024 ** 2;
@@ -35,6 +36,7 @@ const scenarios = {
   today: [pack],
   full: [pack],
   season: [pack],
+  ...audioScenarios,
 };
 // [start, end, KiB/s] relative to the start of each episode. The last
 // slowdown in episode one overlaps the next episode's warm-up window.
@@ -43,9 +45,11 @@ const seasonLimits = [
   [[370, 510, 0], [1060, 1230, 96], [2060, 2220, 96]],
 ];
 const profile = process.argv[2] ?? 'all';
-assert(profile === 'all' || Object.hasOwn(scenarios, profile), 'Unknown playback profile');
+assert(profile === 'all' || profile === 'audio' || Object.hasOwn(scenarios, profile), 'Unknown playback profile');
 const long = ['full', 'season'];
-const cases = profile === 'all' ? Object.keys(scenarios).filter((s) => !long.includes(s) && !['handoff', 'today'].includes(s)) : [profile];
+const cases = profile === 'audio' ? Object.keys(audioScenarios)
+  : profile === 'all' ? Object.keys(scenarios).filter((s) => !long.includes(s) && !['handoff', 'today'].includes(s)
+    && !Object.hasOwn(audioScenarios, s)) : [profile];
 const duration = long.includes(profile) ? 2650 : Number(process.env.CUBO_LAB_SECONDS ?? 640);
 assert(duration >= 640 && duration <= 7200 && duration % 10 === 0);
 const outageSeconds = Number(process.env.CUBO_LAB_OUTAGE_SECONDS ?? 140);
@@ -53,6 +57,7 @@ assert(outageSeconds > 0 && outageSeconds <= 240, 'Use an outage of at most four
 const root = mkdtempSync(join(tmpdir(), 'cubo-playback-'));
 
 function fixture(file) {
+  if (Object.values(audioScenarios).flat().includes(file)) return makeAudioFixture(root, file);
   const [rate, audio, keyframes] = file === single ? [7900, 'eac3', 10]
     : file === compact ? [1100, 'eac3', 10]
     : file === pack ? [4975, 'aac', 8] : [3500, 'aac', 6];
@@ -110,6 +115,7 @@ async function relay(peer, rate, sockets) {
 async function run(browser, binary, scenario) {
   const files = scenarios[scenario];
   const [primary] = files;
+  const audio = Object.hasOwn(audioScenarios, scenario);
   const season = scenario === 'season';
   const today = scenario === 'today';
   const returning = scenario === 'return';
@@ -119,7 +125,9 @@ async function run(browser, binary, scenario) {
   const episodeDate = today ? new Intl.DateTimeFormat('sv-SE', { dateStyle: 'short' }).format() : '2020-01-01';
   // At 557.976s only 2s of the first verified piece are playable.
   // For longer return fixtures reproduce the reported position at 36:34.
-  const start = today ? duration - 82.024
+  // The race deliberately resumes on a different file. Cross-file opens
+  // preserve committed watches but discard attempts shorter than two minutes.
+  const start = scenario === 'audio-race' ? 126 : audio ? 36 : today ? duration - 82.024
     : returning ? Math.min(2193.974754, duration - 362.024)
     : ['stale', 'resume', 'paced', 'handoff'].includes(scenario) ? duration - 362.024
     : ['outage', 'slowdown'].includes(scenario) ? Math.min(500, duration - 400) : 0;
@@ -139,7 +147,7 @@ async function run(browser, binary, scenario) {
   const engine = spawn(binary, ['browser_lab', '--ignored', '--nocapture'], {
     stdio: 'ignore',
     env: { ...process.env, TMPDIR: dir, CUBO_LAB_DIR: seed, CUBO_LAB_MINUTES: season ? '100' : '60',
-      CUBO_LAB_PIECE_KIB: [...files].sort().map((f) => f === pack ? 16384 : 4096).join(','),
+      CUBO_LAB_PIECE_KIB: [...files].sort().map((f) => audio ? 256 : f === pack ? 16384 : 4096).join(','),
       CUBO_LAB_UPLOAD_KBPS: '128000', CUBO_LAB_CACHE_MIB: '1024' },
   });
   const exited = once(engine, 'close');
@@ -257,8 +265,15 @@ async function run(browser, binary, scenario) {
       }
       if (type === 'ended') ended = true;
     });
-    await page.addInitScript(({ key, saved, start, duration, restarting }) => {
-      localStorage.setItem('cubo.sources.v1', JSON.stringify({ [key]: saved }));
+    await page.addInitScript(({ key, saved, start, duration, restarting, scenario, audio }) => {
+      if (!audio) localStorage.setItem('cubo.sources.v1', JSON.stringify({ [key]: saved }));
+      if (['audio-fallback', 'audio-convert', 'audio-missing', 'audio-race'].includes(scenario)) {
+        localStorage.setItem('cubo.audio.default.v1', 'dub');
+      }
+      if (scenario === 'audio-convert') {
+        const supports = MediaSource.isTypeSupported.bind(MediaSource);
+        MediaSource.isTypeSupported = (type) => !type.includes('hvc1') && supports(type);
+      }
       // In the restart case a different device finished the episode
       // after this browser saved a lower-quality in-progress release.
       localStorage.setItem('cubo.playhead', JSON.stringify({ [key]: {
@@ -290,7 +305,7 @@ async function run(browser, binary, scenario) {
           window.mediaEvent(name, v.currentTime, ahead);
         }, true);
       }
-    }, { key, saved, start, duration, restarting });
+    }, { key, saved, start, duration, restarting, scenario, audio });
     await page.route('**/*', async (route) => {
       const req = route.request();
       const { origin, pathname: p, hostname } = new URL(req.url());
@@ -302,7 +317,7 @@ async function run(browser, binary, scenario) {
         return route.fulfill({ path: fileURLToPath(new URL(file, dist)) });
       }
       if (p === '/api/tmdb/tv/123456') return route.fulfill({ json: {
-        id: 123456, name: 'Lab', original_language: 'en', first_air_date: '2019-01-01', genres: [],
+        id: 123456, name: 'Lab', original_language: audio ? 'ja' : 'en', first_air_date: '2019-01-01', genres: [],
         external_ids: { imdb_id: 'tt90123456' }, seasons: [{ season_number: 1, episode_count: handoff ? 3 : 2 }],
         number_of_seasons: 1, status: 'Ended',
       } });
@@ -320,10 +335,13 @@ async function run(browser, binary, scenario) {
         }
         return route.fulfill({ json: { streams } });
       }
+      if (scenario === 'audio-captions' && p.startsWith('/api/subtitle')) {
+        return route.fulfill(externalCaptionResponse(req.url()));
+      }
       if (p.startsWith('/api/')) return route.fulfill({ json: { subtitles: [], results: [] } });
       if (p === '/v1/client-log') {
         const { event, data } = req.postDataJSON();
-        if (event === 'stream_selected') selected.push(data.filename);
+        if (event === 'stream_selected') selected.push(audio ? data : data.filename);
         if (event === 'playback_stall') console.error(scenario, event, JSON.stringify(data));
         if (event === 'session_error' || event === 'playback_stall') errors.push(event);
         return route.fulfill({ status: 204 });
@@ -332,6 +350,7 @@ async function run(browser, binary, scenario) {
         const body = req.postDataJSON();
         const file = files.find((f) => body.magnet.split('&')[0] === magnets[f]);
         assert(file, 'Unknown local fixture');
+        if (scenario === 'audio-race' && file !== primary) await wait(750);
         const response = await route.fetch({ postData: local(file, body) });
         if (returning) returnRequests.push({ path: p, file, at: body.resumeSeconds });
         if (body.nextForSession) prefetch.push(response.status());
@@ -369,6 +388,12 @@ async function run(browser, binary, scenario) {
     let frames, dropped;
     if (returning) await page.getByRole('link', { name: /^Continue Lab/ }).click({ timeout: 5000 });
     else await page.goto(core + watch, { waitUntil: 'domcontentloaded' });
+    if (audio) {
+      await checkAudio(page, scenario, selected);
+      assert.deepEqual(errors, []);
+      assert((await api('/v1/cache')).usedBytes <= 1024 * mib);
+      return;
+    }
     const startupLimit = scenario === 'paced' || handoff ? 130 : 90;
     // Finish measuring recoverable stalls. They still fail the test below.
     while (!ended && age() < seconds && !errors.some((error) => error !== 'playback_stall')

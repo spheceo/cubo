@@ -22,6 +22,31 @@ const english: Stream = {
   seeders: 60, trackers: [],
 };
 
+test('a dub search keeps native fallback behind the dub and never warms an unrelated episode', () => {
+  const original = { ...english, infoHash: 'ja', title: 'Series.Japanese.1080p', filename: 'Series.S01E02.mp4' };
+  const wrong = { ...english, infoHash: 'other', filename: 'Series.S01E03.mp4' };
+  const target = { originalLanguage: 'ja', audio: { dub: 'en', original: 'ja' }, season: 1, episode: 2 };
+  const connection = { transcode: true };
+  assert.deepEqual(rankForPlayback([original, wrong, english], original, connection, target), [english, original]);
+  assert.deepEqual(rankForPlayback([original], null, connection, target), [original]);
+  assert.deepEqual(rankForPlayback([original], null, connection, { ...target, strictAudio: true }), []);
+});
+
+test('an AVC-only device can request one SDR HD conversion without admitting 4K, HDR or foreign dubs', () => {
+  const dual = { ...english, title: 'Series.JPN-ENG.DUAL.1080p.x265', filename: 'Series.DUAL.1080p.x265.mkv' };
+  const titles = ['Series.ITA-ENG.x265', 'Series.ENG.JPN.DUAL.1080p.HDR10.x265', 'Series.JPN-ENG.2160p.x265',
+    'Series.JPN-ENG.1080p_HDR10Plus_x265', 'Series.JPN-ENG.1080p_DV_x265'];
+  const excluded = titles.map((title, i) => ({ ...dual, infoHash: String(i), title }));
+  const target = { originalLanguage: 'ja', audio: { dub: 'en', original: 'ja' }, strictAudio: true };
+  assert.deepEqual(rankForPlayback([...excluded, dual, { ...dual, infoHash: 'other' }], null, { transcode: true }, target), [dual]);
+  assert.deepEqual(rankForPlayback([dual], null, { transcode: false }, target), []);
+  const dubbed = { ...dual, title: 'Series.English.Dubbed.x265' };
+  assert.deepEqual(rankForPlayback([dubbed], null, { transcode: true }, target), [dubbed]);
+  const original = { ...dual, title: 'Series.Japanese.x265', filename: 'Series.Japanese.1080p.x265.mkv' };
+  assert.deepEqual(rankForPlayback([original], null, { transcode: true }, target), []);
+  assert.deepEqual(rankForPlayback([original], null, { transcode: true }, { ...target, strictAudio: false }), [original]);
+});
+
 test('successful torrent and file survive a revisit despite seeder changes', () => {
   const oldStorage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
   const values = new Map<string, string>();

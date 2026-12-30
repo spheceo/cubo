@@ -7,6 +7,7 @@ import {
   isAccessibilityRelease,
   isAutomaticSource,
   isOversizedStream,
+  matchesEpisode,
   playbackBackups,
   rankFastPreviewStreams,
   rankPreviewStreams,
@@ -45,6 +46,29 @@ test('a selected episode filename does not hide explicit season-pack metadata', 
   assert.equal(seasonPackRank({ ...pack, title: 'The Gentlemen Season 2' }, episode), 2);
   assert.equal(seasonPackRank({ ...pack, title: 'The.Gentlemen.S02.1080p' }, episode), 2);
   assert.equal(seasonPackRank({ ...single, title: 'The.Gentlemen.2x01' }, episode), 0);
+});
+
+test('rejects a conflicting sibling episode without rejecting a real pack or an unnumbered file', () => {
+  assert.equal(matchesEpisode('Show.S02.mkv', 'Show S02E08 DUAL', episode), false);
+  assert.equal(matchesEpisode('Show.S01E01.mkv', 'Show.S02.COMPLETE', episode), false);
+  assert.equal(matchesEpisode('Show.2x08.mkv', 'Show.S02.COMPLETE', episode), false);
+  assert.equal(matchesEpisode('Show.S02E08-720p.mkv', 'Show.S02.COMPLETE', episode), false);
+  const sibling = { ...single, filename: 'Show.S02E08.mp4' };
+  assert.deepEqual(rankPreviewStreams([sibling], 'en', episode), []);
+  assert.deepEqual(rankFastPreviewStreams([sibling], 'en', episode), []);
+  assert.equal(matchesEpisode('Show.S02E01.mkv', 'Show S02E01-E08', episode), true);
+  assert.equal(matchesEpisode('Show.S02E01-08.mkv', 'Show Season 2', { season: 2, episode: 5 }), true);
+  assert.equal(matchesEpisode('Show.1920x1080.mkv', 'Show Season 2', episode), true);
+  assert.equal(matchesEpisode('episode.mkv', 'Show.S02E01-08', { season: 2, episode: 7 }), true);
+});
+
+test('captions alone never advertise an English soundtrack', () => {
+  const target = { dub: 'en', original: 'ja' };
+  for (const tag of ['English subtitles', 'ENG.Subs', 'EN_CC', 'Subtitles: English', 'Multi Subs', 'ESub', 'MSubs']) {
+    assert.equal(isAutomaticSource({ ...single, title: `Show.1080p ${tag}\n🇯🇵 / 🇬🇧` }, target), false, tag);
+  }
+  assert.equal(isAutomaticSource({ ...single, title: 'Show.DUAL.JPN-ENG.1080p Multi Subs' }, target), true);
+  assert.equal(isAutomaticSource({ ...single, title: 'Show.DUAL.1080p 🇯🇵 / 🇵🇹' }, target), false);
 });
 
 test('single episodes beat larger healthy packs within the same playback tier', () => {

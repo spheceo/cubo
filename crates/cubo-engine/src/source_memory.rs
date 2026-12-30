@@ -19,7 +19,8 @@ use crate::mkv_index::MkvIndex;
 use crate::transcode::MediaProbe;
 
 /// Raise this when the probe or the index starts to mean something else.
-const MEDIA_VERSION: u32 = 2;
+/// Track titles now distinguish dub captions and identify untagged audio.
+const MEDIA_VERSION: u32 = 3;
 /// Media files kept; each is a few dozen KB at most.
 const MAX_MEDIA_FILES: usize = 500;
 pub const MAX_PEERS: usize = 40;

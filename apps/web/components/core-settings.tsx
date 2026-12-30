@@ -1,11 +1,15 @@
 import { useCallback, useEffect, useState } from 'react';
 import {
+  IoCheckmarkCircle,
   IoLink,
+  IoRadioButtonOff,
   IoRefresh,
   IoServer,
   IoSpeedometer,
   IoTrash,
+  IoVolumeHigh,
 } from 'react-icons/io5';
+import { loadDefaultAudioChoice, saveDefaultAudioChoice } from '@/lib/audio-choice';
 import { useCacheStatus } from '@/lib/use-cache-status';
 import { formatBytes, GIGABYTE } from '@/lib/format';
 import { ConfirmDialog } from '@/components/confirm-dialog';
@@ -32,10 +36,11 @@ import {
 const CACHE_OPTIONS = [1, 2, 5, 10, 25, 50, 100, 250];
 const RECOMMENDED_CACHE_GB = 1;
 
-type CoreTab = 'connection' | 'storage' | 'system';
+type CoreTab = 'connection' | 'playback' | 'storage' | 'system';
 
 const CORE_TABS: { id: CoreTab; label: string }[] = [
   { id: 'connection', label: 'Connection' },
+  { id: 'playback', label: 'Playback' },
   { id: 'storage', label: 'Content cache' },
   { id: 'system', label: 'System' },
 ];
@@ -149,7 +154,7 @@ export function CoreSettings({
               below by overlapping its divider line. */}
           <nav
             aria-label="Core sections"
-            className="mt-4 flex items-end gap-1 overflow-x-auto border-b border-line px-2 sm:overflow-visible sm:px-5"
+            className="mt-4 flex items-end gap-1 overflow-x-auto border-b border-line px-2 sm:px-5"
           >
             {CORE_TABS.map((entry) => {
               const active = entry.id === activeTab;
@@ -170,6 +175,8 @@ export function CoreSettings({
                 >
                   {entry.id === 'connection' ? (
                     <IoLink size={15} />
+                  ) : entry.id === 'playback' ? (
+                    <IoVolumeHigh size={15} />
                   ) : entry.id === 'storage' ? (
                     <IoServer size={15} />
                   ) : (
@@ -212,6 +219,8 @@ export function CoreSettings({
                 searching={searching}
               />
             )
+          ) : activeTab === 'playback' ? (
+            <PlaybackSection />
           ) : connection === null ? (
             <p className="py-16 text-center text-sm text-white/45">
               Connect to Cubo Core first.
@@ -224,6 +233,51 @@ export function CoreSettings({
         </div>
       </section>
     </div>
+  );
+}
+
+function PlaybackSection() {
+  const [choice, setChoice] = useState(loadDefaultAudioChoice);
+  const [failed, setFailed] = useState(false);
+  const options = [
+    { value: 'original', label: 'Original language', detail: 'Play each movie or show in its original language.' },
+    { value: 'dub', label: 'English', detail: 'Use English audio when available. Otherwise, play the original.' },
+  ] as const;
+
+  return (
+    <section aria-labelledby="default-audio">
+      <h3 id="default-audio" className="text-lg font-semibold">Default audio</h3>
+      <p className="mt-1 text-sm leading-6 text-white/60">
+        Cubo turns on English subtitles for non-English audio unless you’ve chosen other caption settings.
+      </p>
+      <div className="mt-5 divide-y divide-line overflow-hidden rounded-2xl bg-white/5">
+        {options.map((option) => (
+          <button
+            key={option.value}
+            type="button"
+            aria-pressed={choice === option.value}
+            onClick={() => {
+              const saved = saveDefaultAudioChoice(option.value);
+              setFailed(!saved);
+              if (saved) setChoice(option.value);
+            }}
+            className="flex w-full cursor-pointer items-center gap-4 p-4 text-left transition-colors hover:bg-white/5 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-white sm:p-5"
+          >
+            {choice === option.value
+              ? <IoCheckmarkCircle size={22} aria-hidden className="shrink-0 text-white" />
+              : <IoRadioButtonOff size={22} aria-hidden className="shrink-0 text-white/40" />}
+            <span>
+              <span className="block font-semibold">{option.label}</span>
+              <span className="mt-1 block text-sm leading-5 text-white/60">{option.detail}</span>
+            </span>
+          </button>
+        ))}
+      </div>
+      {failed && <p role="alert" className="mt-3 text-sm">Couldn’t save this setting on this device.</p>}
+      <p className="mt-4 text-sm leading-6 text-faint">
+        Switch audio in the player for a single movie or series. Changing this default resets those choices on this device.
+      </p>
+    </section>
   );
 }
 

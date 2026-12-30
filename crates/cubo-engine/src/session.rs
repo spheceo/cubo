@@ -110,6 +110,9 @@ pub struct CreateSessionRequest {
     /// language, or "en" for an English dub. Absent keeps the probe's pick.
     #[serde(default)]
     pub audio_language: Option<String>,
+    /// Prefer the original dialogue over a third language if a dub is absent.
+    #[serde(default)]
+    pub original_language: Option<String>,
     /// Re-encode the video instead of copying it. The client asks for this
     /// after the browser failed to decode the source's own bitstream (some
     /// releases carry frames Apple's hardware decoder rejects mid-stream).
@@ -1371,7 +1374,10 @@ impl SessionManager {
             .await;
         let probed = session.elapsed_ms();
         session.update(|inner| inner.timeline.probed_ms = Some(probed));
-        let probe = probe.with_audio_language(request.audio_language.as_deref());
+        let probe = probe.with_audio_language(
+            request.audio_language.as_deref(),
+            request.original_language.as_deref(),
+        );
 
         let video_transcode = !request.native && (request.transcode_video || probe.interlaced);
         let mode = if request.native {
@@ -2472,11 +2478,11 @@ fn choose_mode(probe: &MediaProbe, file_name: &str, hevc_capable: bool) -> Resul
         "vp8" | "vp9" | "av1" => is_webm,
         _ => false,
     };
-    // A browser opening the file plays its first audio track; any other
-    // choice (the dub the viewer asked for, or the original behind it)
-    // needs the remux to map it.
-    let direct_audio =
-        matches!(audio, None | Some("aac" | "mp3" | "opus" | "vorbis")) && probe.audio_is_first();
+    // Browsers can honour the container default over the first track.
+    // If the two disagree, explicitly map the selected one in the remux.
+    let direct_audio = matches!(audio, None | Some("aac" | "mp3" | "opus" | "vorbis"))
+        && probe.audio_is_first()
+        && !probe.audio_tracks.iter().skip(1).any(|track| track.default);
     if direct_video && direct_audio {
         return Ok(Mode::Direct);
     }
@@ -2689,9 +2695,13 @@ mod tests {
                 auxiliary: false,
             },
         ];
-        let original = dual.clone().with_audio_language(Some("de"));
+        let original = dual.clone().with_audio_language(Some("de"), None);
         assert_eq!(choose_mode(&original, "a.mp4", false).unwrap(), Mode::Direct);
-        let dub = dual.with_audio_language(Some("en"));
+        dual.audio_tracks[0].default = false;
+        dual.audio_tracks[1].default = true;
+        let original = dual.clone().with_audio_language(Some("de"), None);
+        assert_eq!(choose_mode(&original, "a.mp4", false).unwrap(), Mode::Hls);
+        let dub = dual.with_audio_language(Some("en"), None);
         assert_eq!(choose_mode(&dub, "a.mp4", false).unwrap(), Mode::Hls);
     }
 
@@ -2770,6 +2780,7 @@ mod tests {
             next_for_session: None,
             hevc: false,
             audio_language: None,
+            original_language: None,
             transcode_video: false,
             native: false,
             peers: Vec::new(),

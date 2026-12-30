@@ -1,6 +1,8 @@
 import { strict as assert } from 'node:assert';
 import { test } from 'node:test';
+import { createClient } from '@cubo/core';
 import {
+  fullCaptionAlternatives,
   isNonSpeechCue,
   cueLookup,
   loadSubtitleCues,
@@ -10,6 +12,38 @@ import {
   releaseTraits,
   rescaleSubtitleCues,
 } from './subtitles';
+
+test('a full dialogue alternative displaces an unlabelled signs-only file, even if the sparse file was first', () => {
+  const track = (length: number, end: number) => ({ cues: Array.from({ length }, () => ({ end })) });
+  const sparse = track(11, 3046);
+  const full = track(508, 3047);
+  assert.deepEqual(fullCaptionAlternatives([sparse, full], 3120), [full]);
+  assert.deepEqual(fullCaptionAlternatives([full, sparse], 3120), [full]);
+  assert.deepEqual(fullCaptionAlternatives([sparse], 3120), [sparse]);
+  const short = track(240, 480);
+  assert.deepEqual(fullCaptionAlternatives([sparse, short], 3120), [sparse, short]);
+  assert.deepEqual(fullCaptionAlternatives([sparse, full], 600), [sparse, full]);
+});
+
+test('the external list excludes forced tracks even when the provider attaches the label to a group', async () => {
+  const original = globalThis.fetch;
+  const plain = { lang: 'eng', url: 'https://subs.test/file', movieReleaseName: 'Series.S03E01.WEB-GROUP' };
+  globalThis.fetch = (async () => Response.json({ subtitles: [
+    { ...plain, id: 'dialogue', season: 3, episode: 1 },
+    { ...plain, id: 'partial', subtitleFileName: 'Series.S03E01.WEB-GROUPforced.srt' },
+    { ...plain, id: 'signs', subtitleFileName: 'Series.S03E01.Signs.and.Songs.srt' },
+    { ...plain, id: 'wrong', season: 3, episode: 2 },
+    { ...plain, id: 'wrong-file', subtitleFileName: 'Series.S03E02.1080p.srt' },
+    { ...plain, id: 'forced', movieReleaseName: 'Series.S03E01.WEB-GROUP-en-forced' },
+    { ...plain, id: 'title', movieReleaseName: 'Forced.Entry.1080p' },
+  ] })) as typeof fetch;
+  try {
+    const results = await createClient().subtitles.get('tv', 'tt1234567', 3, 1);
+    assert.deepEqual(results.map((track) => track.id), ['dialogue', 'title']);
+  } finally {
+    globalThis.fetch = original;
+  }
+});
 
 test('ASS drawings never turn into coordinate lists in the dialogue', () => {
   const cues = parseSubtitleCues(

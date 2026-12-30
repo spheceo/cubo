@@ -68,6 +68,16 @@ export function isPlayableStream(stream: Stream, canTranscode: boolean, hevc = f
   return canTranscode && isRemuxableFilename(streamFilename(stream), streamHint(stream), hevc);
 }
 
+/** An alternate soundtrack may exist only in an HEVC release. Limit the
+ * software fallback to ordinary HD SDR files that Core can convert to AVC. */
+export function needsHevcConversion(stream: Stream): boolean {
+  if (supportsHevcRemux() || !/^(?:720|1080)p$/i.test(stream.quality ?? '')) return false;
+  const hint = `${streamHint(stream)} ${streamFilename(stream)}`.replaceAll('_', ' ');
+  return /(?:x265|h[ ._-]?265|hevc)/i.test(hint)
+    && !/\b(?:hdr(?:10(?:plus)?)?|hlg|dv|dovi|2160p|4k|av1)\b/i.test(hint)
+    && isPlayableStream(stream, true, true);
+}
+
 export function streamFilename(stream: Stream): string {
   return stream.filename ?? stream.title.split('\n')[0] ?? '';
 }

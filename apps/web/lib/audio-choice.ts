@@ -1,23 +1,63 @@
 /**
- * Per-title audio choice for non-English originals: the original language
- * with English subtitles, or an English dub. Asked once per movie or show
- * and remembered, so every episode, the next-episode prefetch and the title
- * page warm-up all pick sources for the same audio.
+ * Playback and prefetch use the same device default. An explicit change
+ * in the player applies to just that movie or series until the viewer
+ * changes the default again.
  */
 import type { MediaType } from '@cubo/core';
 import type { AudioTarget } from './stream-select';
+import type { PlaybackSessionStatus, SessionAudioTrack } from './local-engine';
 
 export type AudioChoice = 'original' | 'dub';
 
 /** The dub on offer. Cubo's audience is English-speaking. */
 export const DUB_LANGUAGE = 'en';
 
+/** Core normally returns two-letter codes. Accept older cached probes and
+ * regional tags without treating an untagged track as a verified dub. */
+export function audioCode(tag: string | null | undefined): string | null {
+  const code = tag?.trim().toLowerCase().split(/[-_]/)[0];
+  if (!code || ['und', 'mul', 'zxx'].includes(code)) return null;
+  if (code === 'english') return DUB_LANGUAGE;
+  try {
+    return Intl.getCanonicalLocales(code)[0]?.toLowerCase() ?? null;
+  } catch {
+    return null;
+  }
+}
+
+export function hasDialogue(tracks: SessionAudioTrack[], wanted: string | null): boolean {
+  return wanted != null && tracks.some((track) => !track.auxiliary && audioCode(track.language) === wanted);
+}
+
+/** Only the track mapped by Core tells us what the viewer will hear. */
+export function sessionDialogue(
+  { audioTracks = [], audioIndex }: Pick<PlaybackSessionStatus, 'audioTracks' | 'audioIndex'>,
+  target: AudioTarget,
+) {
+  const selected = audioIndex == null && audioTracks.length === 1
+    ? audioTracks[0]
+    : audioTracks.find((track) => track.index === audioIndex);
+  const language = audioCode(selected?.language);
+  const wanted = sessionAudioLanguage(target);
+  const dubbing = target !== null && typeof target === 'object';
+  const original = dubbing ? target.original : target;
+  const matches = !selected?.auxiliary && (wanted == null || language === wanted);
+  // Keep untagged originals playable. A known third language or commentary
+  // is never a substitute for either option.
+  const acceptable = !selected?.auxiliary && (
+    matches || !language || language === original || language === DUB_LANGUAGE
+  );
+  const fallback = !matches && (dubbing || language != null || !!selected?.auxiliary);
+  return { language, matches, acceptable, fallback };
+}
+
 const STORAGE_KEY = 'cubo.audio.v1';
+const DEFAULT_KEY = 'cubo.audio.default.v1';
 const MAX_TITLES = 200;
 
 interface SavedChoice {
-  /** Absent when the title never offered a dub but captions were set. */
-  choice?: AudioChoice;
+  /** Ignore the old mandatory prompt's `choice`. Keep caption preferences. */
+  override?: AudioChoice;
   /** The viewer switched subtitles off while listening to the original. */
   captionsOff?: boolean;
 }
@@ -29,7 +69,7 @@ function titleKey(mediaType: MediaType, mediaId: number): string {
 function readAll(): Record<string, SavedChoice> {
   try {
     const parsed = JSON.parse(localStorage.getItem(STORAGE_KEY) ?? '{}');
-    return parsed && typeof parsed === 'object' ? parsed : {};
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
   } catch {
     return {};
   }
@@ -49,17 +89,42 @@ function writeEntry(key: string, entry: SavedChoice): void {
 
 /** Whether a title can be offered an English dub at all. */
 export function offersDub(originalLanguage: string | null): boolean {
-  return originalLanguage != null && originalLanguage.toLowerCase() !== DUB_LANGUAGE;
+  const language = audioCode(originalLanguage);
+  return language != null && language !== DUB_LANGUAGE;
 }
 
-export function loadAudioChoice(mediaType: MediaType, mediaId: number): AudioChoice | null {
-  const saved = readAll()[titleKey(mediaType, mediaId)];
-  return saved?.choice === 'original' || saved?.choice === 'dub' ? saved.choice : null;
+export function loadDefaultAudioChoice(): AudioChoice {
+  try {
+    return localStorage.getItem(DEFAULT_KEY) === 'dub' ? 'dub' : 'original';
+  } catch {
+    return 'original';
+  }
+}
+
+export function saveDefaultAudioChoice(choice: AudioChoice): boolean {
+  if (loadDefaultAudioChoice() === choice) return true;
+  try {
+    const saved = readAll();
+    for (const [key, entry] of Object.entries(saved)) {
+      if (entry?.captionsOff) saved[key] = { captionsOff: true };
+      else delete saved[key];
+    }
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(saved));
+    localStorage.setItem(DEFAULT_KEY, choice);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function loadAudioChoice(mediaType: MediaType, mediaId: number): AudioChoice {
+  const override = readAll()[titleKey(mediaType, mediaId)]?.override;
+  return override === 'original' || override === 'dub' ? override : loadDefaultAudioChoice();
 }
 
 export function saveAudioChoice(mediaType: MediaType, mediaId: number, choice: AudioChoice): void {
   const key = titleKey(mediaType, mediaId);
-  writeEntry(key, { ...readAll()[key], choice });
+  writeEntry(key, { ...readAll()[key], override: choice });
 }
 
 export function loadCaptionsOff(mediaType: MediaType, mediaId: number): boolean {
@@ -75,10 +140,11 @@ export function saveCaptionsOff(mediaType: MediaType, mediaId: number, off: bool
 
 /** What source ranking and Core should aim for. */
 export function audioTargetFor(choice: AudioChoice | null, originalLanguage: string | null): AudioTarget {
-  if (choice === 'dub' && offersDub(originalLanguage)) {
-    return { dub: DUB_LANGUAGE, original: originalLanguage };
+  const original = audioCode(originalLanguage);
+  if (choice === 'dub' && original && original !== DUB_LANGUAGE) {
+    return { dub: DUB_LANGUAGE, original };
   }
-  return originalLanguage;
+  return original;
 }
 
 /** The track language Core should play (ISO 639-1), if any. */

@@ -46,7 +46,8 @@ lists recipes. `just dev` starts Cubo Core (`cargo run -p cubo-cli -- serve
   `build`)
 - `just check` and `just test` in the workspace root
 - Web unit tests: `bun test` in `apps/web`
-- `just test-cache-ui` builds the web app and checks the cache controls in
+- `just test-cache-ui` builds the web app and checks the cache controls and
+  saved default audio language in
   Chrome at desktop and phone sizes. Set `CHROME_BIN` to use a local Chromium
   executable. The test intercepts all requests and runs without a live Core.
 - `just test-home-ui` exercises the release banner, time zones, drawer,
@@ -61,6 +62,12 @@ lists recipes. `just dev` starts Cubo Core (`cargo run -p cubo-cli -- serve
   1 GiB download budget. A local relay controls the seeder's speed.
   The reported download peak excludes converted segments. Use a scratch
   directory on disk for long runs.
+  - `just test-playback-ui audio` uses generated fixtures and also needs
+    libx265. Chromium measures the decoded tone for each language. It
+    checks switches within and across files, pause, position, volume,
+    mute, commentary rejection, delayed and missing dubs, HEVC conversion
+    and full captions versus signs-only tracks. Run a single case with
+    its name from `scripts/playback-audio.mjs`.
   - Run a single case with `just test-playback-ui stale`, `resume`, `return`,
     `restart`, `recovered`, `fallback`, `outage`, `slowdown` or `paced`. The default
     runs all nine. The two longest run for 330 seconds each in real

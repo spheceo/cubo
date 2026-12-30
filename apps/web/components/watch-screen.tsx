@@ -64,13 +64,14 @@ import {
   syncSessionSubtitles,
   type SkipSegments,
 } from '@/lib/local-engine';
-import { supportsHevcRemux } from '@/lib/media-compatibility';
+import { needsHevcConversion, supportsHevcRemux } from '@/lib/media-compatibility';
 import {
   captionLanguage,
   defaultSubtitleId,
   isEnglish,
   loadCaptionPrefs,
   preferredSubtitleId,
+  rankEmbeddedCaptions,
   saveCaptionPrefs,
   type CaptionColor,
   type CaptionPrefs,
@@ -80,9 +81,12 @@ import { armWatchSession, releaseWatchKeepalive } from '@/lib/background-playbac
 import { historyForEpisode, playbackKey } from '@/lib/library';
 import { resolveNextEpisode } from '@/lib/next-episode';
 import { loadPlayhead, playheadDeviceId, pickPlayhead, playableResume, playheadOf, RESUME_END_EPSILON, resumeForSource, resumeSeconds, savePlayhead } from '@/lib/playhead';
-import { isAutomaticSource, playbackBackups, qualityRank, streamKey, type AudioTarget } from '@/lib/stream-select';
+import { isAutomaticSource, isPlaybackSource, matchesEpisode, playbackBackups, qualityRank, streamKey, type AudioTarget } from '@/lib/stream-select';
 import {
+  audioCode,
   audioTargetFor,
+  hasDialogue,
+  sessionDialogue,
   DUB_LANGUAGE,
   languageName,
   loadAudioChoice,
@@ -98,7 +102,10 @@ import { needsReencode, rememberReencode } from '@/lib/decode-fallback';
 import { detectRecapPreview, endWindow, recapWindow, withDialogueCredits, withRecapPreview } from '@/lib/recap-preview';
 import { canStartSavedSource, forgetSource, loadShowSource, loadSource, rememberShowSource, rememberSource } from '@/lib/source-affinity';
 import { createStartupGate, recentStalls, starvationReason, stalledWithin, type Stall } from '@/lib/starvation';
-import { isNonSpeechCue, loadSubtitleCues, pickReleaseTrack, rankSubtitleTracks, rescaleSubtitleCues, type SubtitleCue } from '@/lib/subtitles';
+import {
+  fullCaptionAlternatives, isNonSpeechCue, loadSubtitleCues, pickReleaseTrack,
+  rankSubtitleTracks, rescaleSubtitleCues, sparseCaptions, type SubtitleCue,
+} from '@/lib/subtitles';
 import { useDrawerDialog } from '@/lib/use-drawer-dialog';
 import { prefetchTitle, rankForPlayback } from '@/lib/source-prefetch';
 import { fetchStreams } from '@/lib/stream-cache';
@@ -144,18 +151,11 @@ const HEARTBEAT_MS = 5_000;
 const RECOVERY_LIMIT = 3;
 const RECOVERY_WINDOW_MS = 5 * 60_000;
 
-/** Whether a ready session's file carries `language`. Unknown counts as
- *  yes: older Cores report no tracks, and untagged tracks prove nothing. */
-function hasAudio(status: PlaybackSessionStatus, language: string | null): boolean {
-  const tracks = status.audioTracks ?? [];
-  if (!language || tracks.length === 0) return true;
-  const tagged = tracks.filter((track) => track.language);
-  if (tagged.some((track) => track.language?.toLowerCase() === language.toLowerCase())) return true;
-  return tagged.length < tracks.length;
-}
-
-/** How long the "no English audio" notice stays up. */
 const AUDIO_NOTICE_MS = 7_000;
+/** Once original dialogue is ready, give a competing dub a short head start. */
+const AUDIO_HOLD_MS = 6_000;
+/** A manual switch leaves the current session alive until another is ready. */
+const AUDIO_SWITCH_MS = 20_000;
 
 /** The player's buffer state as client-log fields. */
 function playerBufferLog(buffer: BufferDiagnostics): Record<string, number | undefined> {
@@ -332,15 +332,13 @@ export function WatchScreen({
   /** Core re-encodes the current session's picture. */
   const [reencoding, setReencoding] = useState(false);
   const [episodesOpen, setEpisodesOpen] = useState(false);
-  /** Original audio or English dub, for titles not made in English. Null
-   *  until decided (the viewer is asked once per title when a dub exists). */
-  const [audioChoice, setAudioChoice] = useState<AudioChoice | null>(() => loadAudioChoice(mediaType, mediaId));
-  /** What ranking and Core aim for right now; read by in-flight starts. */
-  const audioTargetRef = useRef<AudioTarget>(audioTargetFor(audioChoice, originalLanguage));
-  /** Resolves the pre-play language question. */
-  const [audioPrompt, setAudioPrompt] = useState<((choice: AudioChoice) => void) | null>(null);
-  /** Whether any eligible source carries English audio. */
-  const [dubAvailable, setDubAvailable] = useState(false);
+  const audioTargetRef = useRef<AudioTarget>(null);
+  const [dubCandidates, setDubCandidates] = useState<string[]>([]);
+  /** Keep a proven way back even if a remembered release left the catalogue. */
+  const dialogueSources = useRef(new Map<string, Stream>());
+  const switchAbortRef = useRef<AbortController | null>(null);
+  const [startPaused, setStartPaused] = useState(false);
+  const soundRef = useRef({ volume: 1, muted: false });
   /** The playing file's audio tracks and the language actually playing. */
   const [playingAudio, setPlayingAudio] = useState<{ tracks: SessionAudioTrack[]; language: string | null } | null>(null);
   const [audioNotice, setAudioNotice] = useState<string | null>(null);
@@ -371,6 +369,8 @@ export function WatchScreen({
   }>({ t0: 0, firstStartAt: null, readyAt: null, session: null, reported: true });
 
   const releaseSession = useCallback(() => {
+    switchAbortRef.current?.abort();
+    switchAbortRef.current = null;
     const current = sessionRef.current;
     sessionRef.current = null;
     userPausedRef.current = false;
@@ -382,6 +382,7 @@ export function WatchScreen({
     const stopForCacheClear = (baseUrl: string) => {
       if (playbackConnection.current?.baseUrl !== baseUrl) return;
       cacheClearingRef.current = true;
+      switchAbortRef.current?.abort();
       playerFlushRef.current?.();
       startAbortRef.current?.abort();
       attemptRef.current += 1;
@@ -405,8 +406,7 @@ export function WatchScreen({
 
   // Listening to a language other than English means captions by default
   // (English unless the viewer keeps captions in another language).
-  const listeningLanguage =
-    playingAudio?.language ?? sessionAudioLanguage(audioTargetFor(audioChoice, originalLanguage));
+  const listeningLanguage = playingAudio?.language ?? originalLanguage;
   const foreignAudio = listeningLanguage != null && !isEnglish(listeningLanguage);
 
   const pickSubtitle = useCallback(
@@ -555,6 +555,8 @@ export function WatchScreen({
 
     storageBlockedRef.current = false;
     releaseSession();
+    setStartPaused(false);
+    setAudioNotice(null);
     startupRef.current.firstStartAt ??= performance.now();
     setStatus('starting');
     setError(null);
@@ -643,6 +645,7 @@ export function WatchScreen({
     more,
     abort,
     stale,
+    handoff,
   }: {
     connection: LocalEngineConnection;
     list: Stream[];
@@ -653,6 +656,11 @@ export function WatchScreen({
     more?: Promise<Stream[]>;
     abort: AbortController;
     stale: () => boolean;
+    handoff?: {
+      target: AudioTarget;
+      /** Called only once the new session has confirmed the requested dialogue. */
+      commit: () => number;
+    };
   }): Promise<boolean> {
     type Racer = {
       stream: Stream;
@@ -663,13 +671,11 @@ export function WatchScreen({
       abort: AbortController;
     };
     let lastError = 'Could not start playback';
-    const audioTarget = audioTargetRef.current;
+    const audioTarget = handoff ? handoff.target : audioTargetRef.current;
     const audioLanguage = sessionAudioLanguage(audioTarget);
     const dubbing = audioTarget !== null && typeof audioTarget === 'object';
-    /** Dub mode: a ready source whose file turned out to have no English
-     *  track waits here while the others keep racing, and plays (original
-     *  audio, English captions) only if none of them has the dub. */
-    let heldBack: { racer: Racer; ready: PlaybackSessionStatus; startAt: number } | null = null;
+    /** A verified original beats an untagged fallback when a dub is missing. */
+    let heldBack: { racer: Racer; ready: PlaybackSessionStatus; startAt: number; since: number } | null = null;
     /** A ready source waiting on a better-quality racer (see QUALITY_HOLD_MS). */
     let qualityHeld: {
       racer: Racer;
@@ -683,7 +689,7 @@ export function WatchScreen({
       const key = streamKey(stream);
       if (queued.has(key)) return;
       if (auto && failedSourcesRef.current.has(stream.infoHash)) return;
-      if (auto && !isAutomaticSource(stream, audioTarget)) {
+      if (auto && !isPlaybackSource(stream, audioTarget)) {
         lastError = dubbing
           ? 'No source with English audio is available.'
           : 'No suitable original-language source is available.';
@@ -727,7 +733,8 @@ export function WatchScreen({
         // assumed (the picture ends before the container says). A resume
         // point past the real end means the title was finished.
         const end = ready.durationSeconds ?? 0;
-        const resumeAt = end > 0 && startAt >= end - RESUME_END_EPSILON ? 0 : startAt;
+        const resumeAt = handoff ? handoff.commit()
+          : end > 0 && startAt >= end - RESUME_END_EPSILON ? 0 : startAt;
         attachSession(connection, racer.stream, racer.index, list.length, auto, switchable, resumeAt, ready, abort, stale);
       };
       const betterRacers = (stream: Stream) =>
@@ -758,6 +765,13 @@ export function WatchScreen({
 
       const launch = () => {
         if (settled || launched >= maxAttempts) return;
+        if (heldBack && queue.length && !isAutomaticSource(queue[0].stream, audioTarget)) return;
+        // Leave one attempt for an original when all the dub candidates
+        // are dead or mislabeled.
+        if (dubbing && !handoff && !heldBack && launched === maxAttempts - 1) {
+          const original = queue.findIndex(({ stream }) => !isAutomaticSource(stream, audioTarget));
+          if (original > 0) queue.unshift(...queue.splice(original, 1));
+        }
         const next = queue.shift();
         if (!next) return;
         launched += 1;
@@ -775,6 +789,14 @@ export function WatchScreen({
 
       const giveUpOrContinue = () => {
         releaseQualityHold();
+        if (heldBack && !qualityHeld && !settled && !stale() && moreDone) {
+          const competing = [...racers].some(({ stream }) => isAutomaticSource(stream, audioTarget))
+            || (launched < maxAttempts && queue.some(({ stream }) => isAutomaticSource(stream, audioTarget)));
+          if (!competing) {
+            play(heldBack.racer, heldBack.ready, heldBack.startAt);
+            return;
+          }
+        }
         if (settled || racers.size > 0) return;
         if (queue.length > 0 && launched < maxAttempts) {
           launch();
@@ -785,7 +807,7 @@ export function WatchScreen({
           play(heldBack.racer, heldBack.ready, heldBack.startAt);
           return;
         }
-        if (!stale()) {
+        if (!stale() && !handoff) {
           setStatus('error');
           setError(lastError);
         }
@@ -804,7 +826,8 @@ export function WatchScreen({
             resumeSeconds: startAt,
             hevc: supportsHevcRemux(),
             audioLanguage,
-            transcodeVideo: reencodingRef.current.has(streamKey(stream)) || needsReencode(stream),
+            originalLanguage,
+            transcodeVideo: reencodingRef.current.has(streamKey(stream)) || needsReencode(stream) || needsHevcConversion(stream),
           });
           racer.sessionId = created.id;
           if (racer.done || settled || stale()) {
@@ -815,6 +838,16 @@ export function WatchScreen({
           const ready = await waitForSession(connection, created.id, {
             signal: racer.abort.signal,
             acceptReady: (status) => {
+              if (handoff) {
+                // A wrong track can be rejected as soon as the probe lands.
+                // For the right one, keep playing until the replacement has
+                // media at the viewer's current position, even on a warm file.
+                if (!sessionDialogue(status, audioTarget).matches) return true;
+                const lead = status.remux?.readyAheadSeconds;
+                if (status.mode === 'hls' && lead != null && lead <= Math.max(0, lastPositionRef.current - startAt)) {
+                  return false;
+                }
+              }
               // A remembered source often has a cached probe but no bytes
               // at the resume point. Keep the race alive during that gap.
               if (!auto) return true;
@@ -825,26 +858,34 @@ export function WatchScreen({
             },
             onStatus: (sessionStatus) => {
               racer.status = sessionStatus;
-              if (!stale() && sessionStatus.phase !== 'failed' && sessionStatus.phase !== 'closed') {
+              if (!handoff && !stale() && sessionStatus.phase !== 'failed' && sessionStatus.phase !== 'closed') {
                 setStage(Math.max(targetRef.current, sessionStage(sessionStatus)));
               }
             },
           });
           if (racer.done || settled || stale()) return;
+          if (season != null && episode != null && !matchesEpisode(ready.fileName, '', { season, episode })) {
+            throw new Error('The selected file belongs to a different episode.');
+          }
           racers.delete(racer);
           racer.done = true;
-          if (dubbing && auto && !hasAudio(ready, audioLanguage)) {
-            shipClientLog(connection, 'info', 'dub_missing', {
+          const dialogue = sessionDialogue(ready, audioTarget);
+          if (handoff ? !dialogue.matches : auto && (!dialogue.acceptable || dialogue.fallback)) {
+            const hold = !handoff && dialogue.acceptable;
+            shipClientLog(connection, 'info', 'audio_unavailable', {
               name: stream.name,
-              source_title: stream.title,
-              held: heldBack == null,
+              wanted: audioLanguage,
+              selected: dialogue.language,
+              held: hold,
             });
-            if (heldBack) {
-              closeSession(connection, ready.id);
+            if (hold && (!heldBack || (dialogue.language && !sessionDialogue(heldBack.ready, audioTarget).language))) {
+              if (heldBack) closeSession(connection, heldBack.ready.id);
+              heldBack = { racer, ready, startAt, since: heldBack?.since ?? performance.now() };
             } else {
-              heldBack = { racer, ready, startAt };
+              closeSession(connection, ready.id);
             }
-            launch();
+            lastError = 'No suitable dialogue track was found for this title.';
+            if (!qualityHeld) launch();
             giveUpOrContinue();
             return;
           }
@@ -878,9 +919,11 @@ export function WatchScreen({
           retire(racer);
           lastError = reason instanceof Error ? reason.message : lastError;
           if (reason instanceof InsufficientStorageError) {
-            storageBlockedRef.current = true;
-            setStatus('error');
-            setError(lastError);
+            if (!handoff) {
+              storageBlockedRef.current = true;
+              setStatus('error');
+              setError(lastError);
+            }
             finish(false);
             return;
           }
@@ -889,8 +932,10 @@ export function WatchScreen({
             source_title: stream.title,
             error: lastError,
           });
-          failedSourcesRef.current.add(stream.infoHash);
-          forgetSource(itemKey, stream.infoHash);
+          if (!handoff) {
+            failedSourcesRef.current.add(stream.infoHash);
+            forgetSource(itemKey, stream.infoHash);
+          }
           giveUpOrContinue();
         }
       };
@@ -899,6 +944,10 @@ export function WatchScreen({
       // rate from a previous read must not hold backups indefinitely.
       const timer = window.setInterval(() => {
         releaseQualityHold();
+        if (!settled && !qualityHeld && heldBack && performance.now() - heldBack.since >= AUDIO_HOLD_MS) {
+          play(heldBack.racer, heldBack.ready, heldBack.startAt);
+          return;
+        }
         // A playable source is already in hand; no new backups.
         if (settled || qualityHeld || racers.size >= RACE_CONCURRENCY) return;
         if (performance.now() - lastLaunch < RACE_STAGGER_MS) return;
@@ -959,13 +1008,18 @@ export function WatchScreen({
     setPlayingRelease([ready.fileName ?? null, stream.title.split('\n')[0] || null]);
     setSkipSegments(null);
     sessionRef.current = { connection, id: ready.id };
+    const changedAudio = activeAudioIndexRef.current !== ready.audioIndex;
     activeAudioIndexRef.current = ready.audioIndex;
     failedCaptionIds.current.clear();
-    if (!sameFile && explicitCaptionRef.current !== null) explicitCaptionRef.current = undefined;
-    setFileTracks((ready.embeddedSubtitles ?? []).map((track) => ({
+    if ((!sameFile || changedAudio) && explicitCaptionRef.current !== null) explicitCaptionRef.current = undefined;
+    const dialogue = sessionDialogue(ready, audioTargetRef.current);
+    const dubLanguage = offersDub(originalLanguage) && dialogue.language === DUB_LANGUAGE ? DUB_LANGUAGE : null;
+    const embedded = rankEmbeddedCaptions(ready.embeddedSubtitles ?? [], dubLanguage);
+    setFileTracks(embedded.map((track) => ({
       id: `mkv:${track.number}`,
       language: captionLanguage(track.language),
-      label: `${languageName(track.language) ?? track.language} · ${track.hearingImpaired ? 'SDH · ' : ''}In file`,
+      label: [languageName(track.language) ?? track.language, track.dub && 'Dub', track.hearingImpaired && 'SDH', 'In file']
+        .filter(Boolean).join(' · '),
       loadWindow: (position, signal) => sessionSubtitleWindow(connection, ready.id, track.number, position, signal),
     })));
     setReencoding(ready.videoTranscode === true);
@@ -975,18 +1029,19 @@ export function WatchScreen({
     const id = ready.torrentId ?? ready.infoHash ?? '';
     activeSourceRef.current = { ...stream, fileIdx: fileIndex };
     activeAutoRef.current = switchable;
+    if (dialogue.language && dialogue.acceptable) {
+      dialogueSources.current.set(dialogue.language, activeSourceRef.current);
+    }
     const audioTracks = ready.audioTracks ?? [];
-    const playing = audioTracks.find((track) => track.index === ready.audioIndex);
-    setPlayingAudio(audioTracks.length > 0 ? { tracks: audioTracks, language: playing?.language ?? null } : null);
-    const wanted = sessionAudioLanguage(audioTargetRef.current);
-    const dubbing = audioTargetRef.current !== null && typeof audioTargetRef.current === 'object';
-    const dubMissing = dubbing && !hasAudio(ready, wanted);
-    rememberableRef.current = !dubMissing;
-    setAudioNotice(
-      dubMissing
-        ? `English audio is unavailable in this release. Playing ${languageName(originalLanguage) ?? 'the original'}.`
-        : null,
-    );
+    setPlayingAudio({ tracks: audioTracks, language: dialogue.language });
+    rememberableRef.current = !dialogue.fallback;
+    const wanted = languageName(sessionAudioLanguage(audioTargetRef.current)) ?? 'Requested';
+    const selected = languageName(dialogue.language);
+    setAudioNotice(dialogue.fallback
+      ? selected
+        ? `${wanted} audio unavailable. Playing in ${selected}.`
+        : `Couldn’t verify ${wanted} audio for this release.`
+      : null);
     shipClientLog(connection, 'info', 'stream_selected', {
       index,
       total,
@@ -1002,7 +1057,7 @@ export function WatchScreen({
       filename: ready.fileName,
       info_hash: stream.infoHash,
       session: ready.id,
-      audio_language: playing?.language ?? undefined,
+      audio_language: dialogue.language ?? undefined,
       audio_tracks: audioTracks.length || undefined,
     });
 
@@ -1085,29 +1140,19 @@ export function WatchScreen({
       foundRef.current = foundPromise;
       const connection = await core.connect().catch(() => null);
       if (cancelled) return;
-      const dubTarget = audioTargetFor('dub', originalLanguage);
-      const dubbable = offersDub(originalLanguage);
-      const hasDub = (found: Stream[]) =>
-        dubbable && rankForPlayback(found, null, connection, { originalLanguage, audio: dubTarget, season, episode }).length > 0;
-      void foundPromise.then((found) => {
-        if (!cancelled) setDubAvailable(hasDub(found));
-      });
-      // First visit to a title not made in English: ask original or dub
-      // before anything starts, but only when an English source exists.
-      let choice = loadAudioChoice(mediaType, mediaId);
-      if (choice === null && dubbable) {
-        const found = await foundPromise;
-        if (cancelled) return;
-        if (hasDub(found)) {
-          choice = await new Promise<AudioChoice>((resolve) => setAudioPrompt(() => resolve));
+      const choice = loadAudioChoice(mediaType, mediaId);
+      setDubCandidates([]);
+      if (offersDub(originalLanguage)) {
+        void foundPromise.then((found) => {
           if (cancelled) return;
-          setAudioPrompt(null);
-          saveAudioChoice(mediaType, mediaId, choice);
-        }
+          const dubbed = rankForPlayback(found, null, connection, {
+            originalLanguage, audio: audioTargetFor('dub', originalLanguage), season, episode, strictAudio: true,
+          });
+          setDubCandidates(dubbed.map(streamKey));
+        });
       }
       const audio = audioTargetFor(choice, originalLanguage);
       audioTargetRef.current = audio;
-      setAudioChoice(choice);
       const savedSource = loadSource(itemKey);
       // Only a lower tier depends on this being a real resume. On a deep
       // link Core may have newer progress than the browser (even a finish).
@@ -1121,11 +1166,11 @@ export function WatchScreen({
       const watched = library?.history.find((item) => item.key === itemKey);
       const playhead = pickPlayhead(local, watched ? playheadOf(watched) : null);
       const continuity = mediaType === 'tv' ? loadShowSource(mediaId) : null;
-      const rank = (found: Stream[], saved: Stream | null) =>
-        rankForPlayback(found, saved, connection, { originalLanguage, audio, season, episode, continuity }, playhead);
+      const rank = (found: Stream[], saved: Stream | null, strictAudio = false) =>
+        rankForPlayback(found, saved, connection, { originalLanguage, audio, season, episode, continuity, strictAudio }, playhead);
       sourceRefreshRef.current = foundPromise.then((found) => rank(found, savedSource));
       try {
-        const preferred = canStartSavedSource(savedSource, playhead) ? rank([], savedSource) : [];
+        const preferred = canStartSavedSource(savedSource, playhead) ? rank([], savedSource, true) : [];
         if (preferred.length > 0 && connection) {
           setSources(preferred);
           // Alternatives join the race as soon as Torrentio answers, so a
@@ -1137,7 +1182,7 @@ export function WatchScreen({
           if (cancelled || storageBlockedRef.current) return;
           if (started) {
             void foundPromise.then((found) => {
-              if (!cancelled) setSources(rank(found, savedSource));
+              if (!cancelled && audioTargetRef.current === audio) setSources(rank(found, savedSource));
             });
             return;
           }
@@ -1183,7 +1228,7 @@ export function WatchScreen({
             airDate && isUpcomingAirDate(airDate)
               ? "This episode hasn't come out yet."
               : typeof audio === 'object' && audio !== null
-                ? 'No sources with English audio were found for this title.'
+                ? 'No suitable English or original-language sources were found for this title.'
                 : 'No suitable original-language sources were found for this title.',
           );
           return;
@@ -1198,7 +1243,6 @@ export function WatchScreen({
 
     return () => {
       cancelled = true;
-      setAudioPrompt(null);
       startAbortRef.current?.abort();
       releaseSession();
     };
@@ -1415,49 +1459,51 @@ export function WatchScreen({
   useEffect(() => {
     if (!imdbId) return;
     let cancelled = false;
-    void queryClient
-      .fetchQuery(streamQueries.subtitles(mediaType, imdbId, season, episode, subtitleMatch))
-      .then((tracks) => {
-        if (cancelled) return;
-        // Per language, the track timed on the playing release (or the
-        // nearest one) comes first, so it is the one the menu keeps.
-        const ranked = rankSubtitleTracks(tracks, playingRelease, videoFps);
-        const displayNames = new Intl.DisplayNames(['en'], { type: 'language' });
-        const candidatesByLang = new Map<string, ExternalSubtitle[]>();
-        for (const track of ranked) {
-          const candidate = playerSubtitleForTrack(track, displayNames);
-          if (!candidate) continue;
-          const existing = candidatesByLang.get(candidate.language) ?? [];
-          if (existing.length < 4 && !existing.some((entry) => entry.id === candidate.id)) {
-            candidatesByLang.set(candidate.language, [...existing, candidate]);
-          }
+    // The exact lookup can arrive before the title list, or return only
+    // some languages. Merge either way and retain same-language backups.
+    let general: SubtitleTrack[] = [];
+    let exact: SubtitleTrack[] = [];
+    const publish = () => {
+      if (cancelled) return;
+      const tracks = [...exact, ...general];
+      // Per language, the track timed on the playing release (or the
+      // nearest one) comes first, so it is the one the menu keeps.
+      const ranked = rankSubtitleTracks(tracks, playingRelease, videoFps);
+      const displayNames = new Intl.DisplayNames(['en'], { type: 'language' });
+      const candidatesByLang = new Map<string, ExternalSubtitle[]>();
+      for (const track of ranked) {
+        const candidate = playerSubtitleForTrack(track, displayNames);
+        if (!candidate) continue;
+        const existing = candidatesByLang.get(candidate.language) ?? [];
+        if (existing.length < 4 && !existing.some((entry) => entry.id === candidate.id)) {
+          candidatesByLang.set(candidate.language, [...existing, candidate]);
         }
-        const cache = readSubtitleSyncCache();
-        const prepared: ExternalSubtitle[] = [];
-        for (const candidates of candidatesByLang.values()) {
-          const choice = pickReleaseTrack(candidates, failedCaptionIds.current, explicitCaptionRef.current, (track) => {
-            const key = syncKey(track);
-            return key ? timingRef.current.get(key) ?? cache[key] : undefined;
-          });
-          if (choice) prepared.push(choice);
-        }
-        // Upgrade passes must never leave the viewer worse off: a release
-        // match that comes up empty (provider doesn't know this hash) keeps
-        // the title-ID tracks already on screen.
-        if (subtitleMatch != null && prepared.length === 0) return;
-        subtitleCandidatesByLangRef.current = candidatesByLang;
-        // Reserve places for English and the viewer's preferred language
-        // without reordering the provider's menu.
-        const preferred = captionPrefs.language && captionLanguage(captionPrefs.language);
-        const keep = prepared.filter((track) => isEnglish(track.language) || track.language === preferred);
-        const others = prepared.filter((track) => !keep.includes(track)).slice(0, MAX_SUBTITLE_LANGUAGES - keep.length);
-        setExternalTracks(prepared.filter((track) => keep.includes(track) || others.includes(track)));
-      })
-      .catch(() => {
-        // A failed upgrade likewise keeps working tracks; only a failed
-        // first lookup means the title genuinely has none.
-        if (!cancelled && subtitleMatch == null) setExternalTracks([]);
-      });
+      }
+      const cache = readSubtitleSyncCache();
+      const prepared: ExternalSubtitle[] = [];
+      for (const candidates of candidatesByLang.values()) {
+        const choice = pickReleaseTrack(candidates, failedCaptionIds.current, explicitCaptionRef.current, (track) => {
+          const key = syncKey(track);
+          return key ? timingRef.current.get(key) ?? cache[key] : undefined;
+        });
+        if (choice) prepared.push(choice);
+      }
+      subtitleCandidatesByLangRef.current = candidatesByLang;
+      // Reserve places for English and the viewer's preferred language
+      // without reordering the provider's menu.
+      const preferred = captionPrefs.language && captionLanguage(captionPrefs.language);
+      const keep = prepared.filter((track) => isEnglish(track.language) || track.language === preferred);
+      const others = prepared.filter((track) => !keep.includes(track)).slice(0, MAX_SUBTITLE_LANGUAGES - keep.length);
+      setExternalTracks(prepared.filter((track) => keep.includes(track) || others.includes(track)));
+    };
+    void queryClient.fetchQuery(streamQueries.subtitles(mediaType, imdbId, season, episode))
+      .then((tracks) => { general = tracks; publish(); })
+      .catch(() => { if (!cancelled && !exact.length) setExternalTracks([]); });
+    if (subtitleMatch) {
+      void queryClient.fetchQuery(streamQueries.subtitles(mediaType, imdbId, season, episode, subtitleMatch))
+        .then((tracks) => { exact = tracks; publish(); })
+        .catch(() => undefined);
+    }
     return () => {
       cancelled = true;
     };
@@ -1510,7 +1556,7 @@ export function WatchScreen({
         return;
       }
     }
-    if (activeTrack.loadWindow || (activeTrack.hashMatch && reason !== 'manual')) return;
+    if (activeTrack.loadWindow) return;
 
     syncAbortRef.current?.abort();
     if (syncRetryTimerRef.current != null) {
@@ -1519,6 +1565,13 @@ export function WatchScreen({
     }
     const controller = new AbortController();
     syncAbortRef.current = controller;
+    const duration = videoDurationHint ?? lastDurationRef.current;
+    const exact = activeTrack.hashMatch && reason !== 'manual';
+    if (exact) {
+      if (rankedCandidates.length < 2) return;
+      const cues = await loadSubtitleCues(activeTrack.src);
+      if (controller.signal.aborted || !sparseCaptions(cues.length, duration)) return;
+    }
     if (reason === 'enable' || reason === 'manual') setSubtitleSyncState('syncing');
 
     const candidates: ExternalSubtitle[] = [activeTrack];
@@ -1542,8 +1595,16 @@ export function WatchScreen({
       }),
     );
     if (controller.signal.aborted) return;
-    const syncPayload = loaded.filter((track) => track.cues.length > 0);
-    if (syncPayload.length === 0) {
+    const syncPayload = fullCaptionAlternatives(loaded.filter((track) => track.cues.length > 0), duration);
+    const replacement = syncPayload[0] && candidates.find((track) => track.id === syncPayload[0].id);
+    if (replacement && replacement.id !== activeTrack.id) {
+      failedCaptionIds.current.add(activeTrack.id);
+      explicitCaptionRef.current = replacement.id;
+      setExternalTracks((current) => replaceSubtitleTrack(current, replacement));
+      setActiveSubtitleId(replacement.id);
+      return;
+    }
+    if (exact || syncPayload.length === 0) {
       setSubtitleSyncState((previous) => (previous === 'syncing' ? 'idle' : previous));
       return;
     }
@@ -1926,6 +1987,7 @@ export function WatchScreen({
         fileIndex: backup.fileIdx,
         resumeSeconds: Math.max(0, backupAt - 1),
         hevc: supportsHevcRemux(),
+        transcodeVideo: needsHevcConversion(backup),
       });
       return;
     }
@@ -2036,73 +2098,117 @@ export function WatchScreen({
     failOver();
   }
 
-  // The viewer switched between the original and the English dub in the
-  // player. The same file restarts on the other track when it has one;
-  // otherwise the title's sources are re-ranked for the new language and
-  // raced from the current position.
-  function switchAudio(next: AudioChoice) {
-    if (next === audioChoice) return;
-    const target = audioTargetFor(next, originalLanguage);
-    const wanted = sessionAudioLanguage(target);
-    const position = lastPositionRef.current;
+  const originalCode = audioCode(originalLanguage);
+  const activeAudio = playingAudio?.language === DUB_LANGUAGE ? 'dub'
+    : playingAudio?.language === originalCode ? 'original' : undefined;
+
+  // Keep the playing session (and its heartbeat) until the replacement is
+  // ready with the requested dialogue. A failed switch is non-destructive.
+  async function switchAudio(next: AudioChoice) {
+    const current = sessionRef.current;
     const active = activeSourceRef.current;
-    playerFlushRef.current?.();
-    const sameFile = active != null
-      && (playingAudio?.tracks ?? []).some((track) => track.language === wanted);
-    const commit = () => {
-      saveAudioChoice(mediaType, mediaId, next);
-      setAudioChoice(next);
-      audioTargetRef.current = target;
-      if (next === 'dub' && !captionPrefs.enabled) setActiveSubtitleId(null);
-      if (playbackConnection.current) {
-        shipClientLog(playbackConnection.current, 'info', 'audio_switched', {
-          choice: next,
-          same_file: sameFile,
-          position: Math.round(position) || undefined,
-        });
-      }
-    };
-    if (sameFile && active) {
-      commit();
-      const list = [active, ...sources.filter((stream) => streamKey(stream) !== streamKey(active))];
-      setSources(list);
-      // Restart this very file (no race), but Cubo's pick stays Cubo's
-      // pick: a starving source can still be switched away from.
-      void start(list, 0, false, position, undefined, activeAutoRef.current);
+    if (!current || !active) return;
+    if (next === activeAudio) {
+      // Choosing the playing language again cancels a pending change.
+      switchAbortRef.current?.abort();
+      switchAbortRef.current = null;
+      setAudioNotice(null);
       return;
     }
-    const attempt = attemptRef.current;
-    void (foundRef.current ?? Promise.resolve([] as Stream[])).then((found) => {
-      if (attemptRef.current !== attempt) return;
-      const ranked = rankForPlayback(found, null, playbackConnection.current, {
-        originalLanguage,
-        audio: target,
-        season,
-        episode,
-      }).filter((stream) => !failedSourcesRef.current.has(stream.infoHash));
-      if (ranked.length === 0) {
-        setAudioNotice(next === 'dub'
-          ? 'No source with English audio is available for this title.'
-          : 'No original-language source is available for this title.');
+    const target = audioTargetFor(next, originalLanguage);
+    const wanted = sessionAudioLanguage(target);
+    if (!wanted) return;
+    const sameFile = hasDialogue(playingAudio?.tracks ?? [], wanted);
+    const { connection } = current;
+    switchAbortRef.current?.abort();
+    const abort = new AbortController();
+    switchAbortRef.current = abort;
+    const unavailable = `${languageName(wanted) ?? 'Requested'} audio couldn’t be started. Keeping the current audio.`;
+    setAudioNotice(`Switching to ${languageName(wanted) ?? 'original'} audio…`);
+    const timer = window.setTimeout(() => {
+      if (switchAbortRef.current !== abort) return;
+      abort.abort();
+      setAudioNotice(unavailable);
+    }, AUDIO_SWITCH_MS);
+    try {
+      const discovered = foundRef.current ?? Promise.resolve([] as Stream[]);
+      // A confirmed track on this file needs no discovery, even on a cold resume.
+      const ranked = sameFile ? [active] : rankForPlayback(
+        (await discovered).filter((stream) => (stream.infoHash !== active.infoHash
+          || (stream.fileIdx != null && stream.fileIdx !== active.fileIdx))
+          && !failedSourcesRef.current.has(stream.infoHash)),
+        dialogueSources.current.get(wanted) ?? null, connection,
+        { originalLanguage, audio: target, season, episode, strictAudio: true },
+      );
+      if (abort.signal.aborted || sessionRef.current !== current) return;
+      if (!ranked.length) {
+        setAudioNotice(unavailable);
         return;
       }
-      commit();
-      setSources(ranked);
-      void start(ranked, 0, true, position);
-    });
+      playerFlushRef.current?.();
+      const started = await raceSessions({
+        connection,
+        list: ranked,
+        startIndex: 0,
+        auto: !sameFile,
+        switchable: sameFile ? activeAutoRef.current : true,
+        startAtFor: () => lastPositionRef.current,
+        abort,
+        stale: () => abort.signal.aborted,
+        handoff: {
+          target,
+          commit: () => {
+            // The viewer may have paused, resumed or sought during discovery.
+            playerFlushRef.current?.();
+            const paused = userPausedRef.current;
+            const position = lastPositionRef.current;
+            switchAbortRef.current = null;
+            startAbortRef.current?.abort();
+            startAbortRef.current = abort;
+            attemptRef.current += 1;
+            releaseSession();
+            userPausedRef.current = paused;
+            setStartPaused(paused);
+            setDownloadedRanges(null);
+            bufferingSinceRef.current = null;
+            bufferingStatusRef.current = null;
+            stallsRef.current = [];
+            recoveriesRef.current = null;
+            audioTargetRef.current = target;
+            saveAudioChoice(mediaType, mediaId, next);
+            setSources(ranked);
+            const refreshed = discovered.then((found) => rankForPlayback(
+              found, sameFile ? active : null, connection, { originalLanguage, audio: target, season, episode },
+            ));
+            sourceRefreshRef.current = refreshed;
+            void refreshed.then((list) => {
+              if (abort.signal.aborted) return;
+              setSources(sameFile ? [active, ...list.filter((stream) => stream.infoHash !== active.infoHash)] : list);
+            });
+            shipClientLog(connection, 'info', 'audio_switched', {
+              choice: next, same_file: sameFile, position: Math.round(position), paused,
+            });
+            return position;
+          },
+        },
+      });
+      if (!started && !abort.signal.aborted) setAudioNotice(unavailable);
+    } finally {
+      window.clearTimeout(timer);
+      if (switchAbortRef.current === abort) switchAbortRef.current = null;
+    }
   }
 
   useEffect(() => {
-    if (!audioNotice) return;
+    if (!audioNotice || (switchAbortRef.current && !switchAbortRef.current.signal.aborted)) return;
     const timer = window.setTimeout(() => setAudioNotice(null), AUDIO_NOTICE_MS);
     return () => window.clearTimeout(timer);
   }, [audioNotice]);
 
   const originalName = languageName(originalLanguage) ?? 'Original';
-  // The in-player audio menu: offered when the title has a dub on offer
-  // and either the file already carries both tracks or a dub source exists.
   const audioOptions = offersDub(originalLanguage)
-    && (dubAvailable || (playingAudio?.tracks.some((track) => track.language === DUB_LANGUAGE) ?? false))
+    && (hasDialogue(playingAudio?.tracks ?? [], DUB_LANGUAGE)
+      || dialogueSources.current.has(DUB_LANGUAGE) || dubCandidates.some((key) => key !== activeKey))
     ? [
         { value: 'original', label: `${originalName} (original)` },
         { value: 'dub', label: 'English' },
@@ -2117,6 +2223,9 @@ export function WatchScreen({
       {videoUrl && status === 'ready' ? (
         <div className="relative min-h-0 flex-1">
           <VideoPlayer
+          key={videoUrl}
+          startPaused={startPaused}
+          soundRef={soundRef}
           fullscreenTargetRef={fullscreenTargetRef}
           topRightControls={(() => {
             const hasEpisodes = mediaType === 'tv' && season != null && episode != null && Boolean(seasons?.length);
@@ -2199,8 +2308,8 @@ export function WatchScreen({
           sections={playerSkips?.sections}
           onSeekIntent={recordSeekIntent}
           audioOptions={audioOptions}
-          activeAudio={audioChoice ?? 'original'}
-          onPickAudio={(value) => switchAudio(value === 'dub' ? 'dub' : 'original')}
+          activeAudio={activeAudio}
+          onPickAudio={(value) => void switchAudio(value === 'dub' ? 'dub' : 'original')}
           onError={(failure) => {
             if (cacheClearingRef.current) return;
             const session = sessionRef.current;
@@ -2264,16 +2373,11 @@ export function WatchScreen({
           <div className="relative flex w-full max-w-xl flex-col items-center text-center">
             <LogoLoader
               title={title}
-              progress={busy && !audioPrompt ? Math.min(progress, 1) : null}
+              progress={busy ? Math.min(progress, 1) : null}
               logoPath={logoPath}
             />
 
-            {audioPrompt ? (
-              <AudioPrompt
-                originalName={originalName}
-                onPick={(choice) => audioPrompt(choice)}
-              />
-            ) : busy ? (
+            {busy ? (
               audioNotice ? <p className="mt-9 text-sm leading-6 text-white/70">{audioNotice}</p> : null
             ) : (
               <>
@@ -2314,44 +2418,6 @@ export function WatchScreen({
         </div>
       )}
 
-    </div>
-  );
-}
-
-/** First visit to a title not made in English: listen to the original
- *  with English subtitles (the default), or the English dub. */
-function AudioPrompt({
-  originalName,
-  onPick,
-}: {
-  originalName: string;
-  onPick: (choice: AudioChoice) => void;
-}) {
-  const firstRef = useRef<HTMLButtonElement>(null);
-  useEffect(() => firstRef.current?.focus(), []);
-  return (
-    <div className="mt-9 flex w-full flex-col items-center" role="group" aria-label="Audio language">
-      <p className="text-lg font-semibold text-white">How would you like to watch?</p>
-      <p className="mt-1.5 text-sm text-white/60">You can change this later in the player settings.</p>
-      <div className="mt-6 flex w-full max-w-sm flex-col gap-3">
-        <button
-          ref={firstRef}
-          type="button"
-          onClick={() => onPick('original')}
-          className="flex cursor-pointer flex-col items-center justify-center rounded-2xl bg-white px-6 py-3.5 text-black transition-colors hover:bg-white/85"
-        >
-          <span className="font-semibold">{originalName} (original)</span>
-          <span className="text-sm text-black/60">With English subtitles</span>
-        </button>
-        <button
-          type="button"
-          onClick={() => onPick('dub')}
-          className="flex cursor-pointer flex-col items-center justify-center rounded-2xl bg-control px-6 py-3.5 text-white transition-colors hover:bg-control-hover"
-        >
-          <span className="font-semibold">English</span>
-          <span className="text-sm text-white/55">Dubbed audio</span>
-        </button>
-      </div>
     </div>
   );
 }

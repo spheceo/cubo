@@ -739,6 +739,10 @@ mod tests {
         let track = TextTrack::parse(&entry, Some(1), Some("S_TEXT/ASS")).unwrap();
         assert_eq!(track.language, "de");
         assert!(track.hearing_impaired);
+        assert!(!track.dub);
+        let entry = element(0x536E, b"English (dub) [CC]");
+        let track = TextTrack::parse(&entry, Some(2), Some("S_TEXT/UTF8")).unwrap();
+        assert!(track.dub && track.hearing_impaired);
     }
 
     #[test]

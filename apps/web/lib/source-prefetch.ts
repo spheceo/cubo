@@ -9,11 +9,11 @@ import type { LibraryItem, MediaType, Stream } from '@cubo/core';
 import { buildMagnet, prefetchSource, type LocalEngineConnection } from './local-engine';
 import { playbackKey } from './library';
 import { loadPlayhead, pickPlayhead, playableResume, playheadOf, resumeForSource, type StoredPlayhead } from './playhead';
-import { supportsHevcRemux } from './media-compatibility';
+import { needsHevcConversion, supportsHevcRemux } from './media-compatibility';
 import { canStartSavedSource, loadShowSource, loadSource, preferContinuity, preferSource } from './source-affinity';
 import { fetchStreams } from './stream-cache';
-import { isAutomaticSource, rankStreams, type AudioTarget } from './stream-select';
-import { savedAudioTarget } from './audio-choice';
+import { isAutomaticSource, matchesEpisode, rankStreams, weakSwarmRank, type AudioTarget } from './stream-select';
+import { offersDub, savedAudioTarget } from './audio-choice';
 import { onCacheClear } from './cache-events';
 
 /** One warm-up per title per window: page revisits and re-renders are free. */
@@ -49,7 +49,8 @@ export function rankForPlayback(
   found: Stream[],
   saved: Stream | null,
   connection: Pick<LocalEngineConnection, 'transcode'> | null,
-  target: Pick<PrefetchTarget, 'originalLanguage' | 'audio' | 'season' | 'episode' | 'continuity'>,
+  target: Pick<PrefetchTarget, 'originalLanguage' | 'audio' | 'season' | 'episode' | 'continuity'>
+    & { strictAudio?: boolean },
   playhead?: StoredPlayhead | null,
 ): Stream[] {
   const audio = target.audio === undefined ? target.originalLanguage : target.audio;
@@ -63,17 +64,42 @@ export function rankForPlayback(
         ),
       ]
     : found;
-  const ranked = rankStreams(
-    candidates,
-    { transcode: connection?.transcode ?? false, hevc: supportsHevcRemux() },
-    audio,
-    target.season != null && target.episode != null
-      ? { season: target.season, episode: target.episode }
-      : null,
-  ).filter((stream) => isAutomaticSource(stream, audio));
-  const preferred = preferSource(ranked, saved, playhead);
-  if (saved && preferred[0]?.infoHash === saved.infoHash) return preferred;
-  return preferContinuity(preferred, target.continuity ?? null);
+  const capabilities = { transcode: connection?.transcode ?? false, hevc: supportsHevcRemux() };
+  const episode = target.season != null && target.episode != null
+    ? { season: target.season, episode: target.episode }
+    : null;
+  function rank(list: Stream[], language: AudioTarget, hevc = capabilities.hevc) {
+    const ranked = rankStreams(list, { ...capabilities, hevc }, language, episode)
+      .filter((stream) => isAutomaticSource(stream, language));
+    const preferred = preferSource(ranked, saved, playhead);
+    if (saved && preferred[0]?.infoHash === saved.infoHash) return preferred;
+    return preferContinuity(preferred, target.continuity ?? null);
+  }
+  const matching = candidates.filter((stream) => matchesEpisode(stream.filename, stream.title, episode));
+  const preferred = rank(matching, audio);
+  const dub = audio && typeof audio === 'object' ? audio : null;
+  const missingOriginal = !preferred.length && typeof audio === 'string' && offersDub(audio);
+  if (capabilities.transcode && !capabilities.hevc && (dub || missingOriginal)) {
+    // Keep at most one converter in the race. Healthy compatible releases
+    // get the first two slots, then try a likely dual-language file.
+    const convertible = matching.filter((stream) => needsHevcConversion(stream)
+      && (!dub || isAutomaticSource(stream, dub.original)
+        || /\b(?:eng(?:lish)?[ ._-]*dub(?:bed)?|dubbed[ ._-]*eng(?:lish)?)\b/i.test(stream.title)));
+    const [alternate] = rank(convertible, audio, true);
+    if (alternate) {
+      const healthy = preferred.filter((stream) => !weakSwarmRank(stream)).length;
+      const slot = alternate === saved ? 0 : Math.min(2, healthy || (preferred.length ? 1 : 0));
+      preferred.splice(slot, 0, alternate);
+    }
+  }
+  if (target.strictAudio || !audio || typeof audio !== 'object') return preferred;
+  const dubbed = new Set(preferred);
+  const originals = rank(matching.filter((stream) => !dubbed.has(stream)), audio.original);
+  if (!preferred.length && !originals.length && capabilities.transcode && !capabilities.hevc) {
+    // English preferred, but the only surviving release is an HEVC original.
+    return rank(matching.filter(needsHevcConversion), audio.original, true).slice(0, 1);
+  }
+  return [...preferred, ...originals];
 }
 
 export async function prefetchTitle(
@@ -98,7 +124,8 @@ export async function prefetchTitle(
   recent.set(cacheKey, now);
   if (recent.size > 48) recent.delete(recent.keys().next().value!);
 
-  const rank = (found: Stream[]) => rankForPlayback(found, saved, connection, { ...target, audio, continuity }, playhead)[0];
+  const rank = (found: Stream[], strictAudio = false) =>
+    rankForPlayback(found, saved, connection, { ...target, audio, continuity, strictAudio }, playhead)[0];
   const found = fetchStreams(
     target.mediaType,
     target.imdbId,
@@ -106,7 +133,7 @@ export async function prefetchTitle(
     target.episode ?? undefined,
   ).catch(() => [] as Stream[]);
   // Warm the same file Play can open while discovery runs.
-  const early = startSaved ? rank([]) : null;
+  const early = startSaved ? rank([], true) : null;
   const choice = early ?? rank(await found);
   if (recent.get(cacheKey) !== now) return;
   const accepted = choice && await prefetchSource(connection, {
@@ -115,6 +142,7 @@ export async function prefetchTitle(
     title: target.title,
     fileIndex: choice.fileIdx ?? null,
     hevc: supportsHevcRemux(),
+    transcodeVideo: needsHevcConversion(choice),
     resumeSeconds: resumeForSource(resume, local?.infoHash, choice.infoHash),
     nextForSession: target.nextForSession,
   });

@@ -337,19 +337,23 @@ impl MediaProbe {
             .is_none_or(|track| Some(track.index) == self.audio_stream_index)
     }
 
-    /// Switches to the viewer's chosen audio language (ISO 639-1, e.g. "de"
-    /// for a German original, "en" for an English dub). When the file has
-    /// no such track, the container's default (then the first) track plays
-    /// rather than the English preference, which would be the dub. Without
-    /// a choice the probe's own pick stands.
-    pub fn with_audio_language(mut self, language: Option<&str>) -> Self {
-        let Some(wanted) = language.and_then(language_code) else {
+    /// Choose dialogue in the requested language, then the original, then
+    /// the container default. A commentary track never supplants dialogue.
+    pub fn with_audio_language(mut self, language: Option<&str>, original: Option<&str>) -> Self {
+        let Some(wanted) = language.and_then(audio_tag) else {
             return self;
         };
-        let track = self
-            .audio_tracks
-            .iter()
-            .min_by_key(|track| (track.language.as_deref() != Some(wanted), track.auxiliary, !track.default));
+        let original = original.and_then(audio_tag);
+        let track = self.audio_tracks.iter().min_by_key(|track| {
+            // Cached probes may still have region or three-letter tags.
+            let language = track.language.as_deref().and_then(audio_tag);
+            (
+                track.auxiliary,
+                language.as_deref() != Some(wanted.as_str()),
+                original.is_some() && language != original,
+                !track.default,
+            )
+        });
         if let Some(track) = track {
             self.audio_stream_index = Some(track.index);
             self.audio_codec = track.codec.clone();
@@ -394,15 +398,38 @@ pub fn language_code(tag: &str) -> Option<&'static str> {
         ("id", &["id", "ind", "indonesian"]),
         ("ms", &["ms", "may", "msa", "malay"]),
         ("tl", &["tl", "tgl", "fil", "tagalog", "filipino"]),
-        ("ja", &["ja", "jpn", "japanese"]),
+        ("ja", &["ja", "jpn", "jap", "japanese"]),
         ("ko", &["ko", "kor", "korean"]),
         ("zh", &["zh", "chi", "zho", "cn", "chinese", "mandarin", "cmn"]),
     ];
-    let tag = tag.trim().to_ascii_lowercase();
+    let tag = tag.trim().split(['-', '_']).next()?.to_ascii_lowercase();
     CODES
         .iter()
         .find(|(_, names)| names.contains(&tag.as_str()))
         .map(|(code, _)| *code)
+}
+
+fn audio_tag(tag: &str) -> Option<String> {
+    if let Some(code) = language_code(tag) {
+        return Some(code.to_owned());
+    }
+    // Support exact matches for languages outside the alias table.
+    let primary = tag.trim().split(['-', '_']).next()?.to_ascii_lowercase();
+    ((2..=3).contains(&primary.len())
+        && primary.bytes().all(|b| b.is_ascii_alphabetic())
+        && !matches!(primary.as_str(), "und" | "mul" | "zxx"))
+    .then_some(primary)
+}
+
+fn track_language(stream: &FfprobeStream) -> Option<String> {
+    stream.tags.language.as_deref().and_then(audio_tag).or_else(|| {
+        // Some muxers leave the tag undetermined and name the audio track
+        // "Japanese [Original]" or "English (Dub)". Only trust a leading
+        // language name/code, never a mention in the middle of a sentence.
+        let title = stream.tags.title.as_deref()?.trim();
+        let first = title.split([' ', '(', '[', '.', ':']).next()?;
+        language_code(first).map(str::to_owned)
+    })
 }
 
 fn audio_tracks(streams: &[FfprobeStream]) -> Vec<AudioTrack> {
@@ -410,16 +437,10 @@ fn audio_tracks(streams: &[FfprobeStream]) -> Vec<AudioTrack> {
         .iter()
         .filter(|stream| stream.codec_type.as_deref() == Some("audio"))
         .filter_map(|stream| {
-            let language = stream.tags.language.as_deref().and_then(|tag| {
-                language_code(tag).map(str::to_owned).or_else(|| {
-                    let tag = tag.trim().to_ascii_lowercase();
-                    (!tag.is_empty() && tag != "und").then_some(tag)
-                })
-            });
             Some(AudioTrack {
                 index: stream.index?,
                 codec: stream.codec_name.clone(),
-                language,
+                language: track_language(stream),
                 default: stream.disposition.default == Some(1),
                 auxiliary: auxiliary_audio(stream),
             })
@@ -488,10 +509,16 @@ fn auxiliary_audio(stream: &FfprobeStream) -> bool {
     stream.disposition.comment == Some(1)
         || stream.disposition.visual_impaired == Some(1)
         || stream.tags.title.as_ref().is_some_and(|title| {
-            let title = title.to_ascii_lowercase();
+            let title = title.to_ascii_lowercase().replace(['.', '_', '-'], " ");
             title.contains("commentary")
                 || title.contains("audio description")
+                || title.contains("audio described")
+                || title.contains("described audio")
                 || title.contains("descriptive audio")
+                || title.contains("visually impaired")
+                || title
+                    .split(|c: char| !c.is_ascii_alphanumeric())
+                    .any(|word| word == "ad")
         })
 }
 
@@ -501,7 +528,7 @@ fn pick_audio_stream(streams: &[FfprobeStream]) -> Option<&FfprobeStream> {
         .iter()
         .filter(|s| s.codec_type.as_deref() == Some("audio"))
         .min_by_key(|stream| {
-            let english = stream.tags.language.as_deref().and_then(language_code) == Some("en");
+            let english = track_language(stream).as_deref() == Some("en");
             (
                 auxiliary_audio(stream),
                 !english,
@@ -755,9 +782,38 @@ mod tests {
             let mut probe = dual();
             probe.audio_tracks = audio_tracks(&streams);
             assert_eq!(
-                probe.with_audio_language(Some("en")).audio_stream_index,
+                probe.with_audio_language(Some("en"), None).audio_stream_index,
                 Some(3)
             );
+        }
+
+        #[test]
+        fn missing_dub_prefers_original_dialogue_over_commentary_and_a_third_language() {
+            use super::super::{audio_tracks, FfprobeStream};
+            let streams: Vec<FfprobeStream> = serde_json::from_str(r#"[
+                {"index":1,"codec_type":"audio","tags":{"language":"ita"},"disposition":{"default":1}},
+                {"index":2,"codec_type":"audio","tags":{"language":"eng","title":"English [AD]"}},
+                {"index":3,"codec_type":"audio","tags":{"language":"en-GB","title":"Director Commentary"}},
+                {"index":4,"codec_type":"audio","tags":{"language":"und","title":"Japanese [Original]"}}
+            ]"#).unwrap();
+            let mut probe = dual();
+            probe.audio_tracks = audio_tracks(&streams);
+            assert_eq!(probe.audio_tracks[3].language.as_deref(), Some("ja"));
+            let original = probe.clone().with_audio_language(Some("en"), Some("ja"));
+            assert_eq!(original.audio_stream_index, Some(4));
+            let default = probe.with_audio_language(Some("en"), None);
+            assert_eq!(default.audio_stream_index, Some(1));
+        }
+
+        #[test]
+        fn regional_and_unlisted_language_tags_select_real_dialogue() {
+            let mut probe = dual();
+            probe.audio_tracks[0].language = Some("bn".into());
+            probe.audio_tracks[1].language = Some("eng_US".into());
+            let original = probe.clone().with_audio_language(Some("bn-BD"), None);
+            assert_eq!(original.audio_stream_index, Some(1));
+            let dub = probe.with_audio_language(Some("en"), None);
+            assert_eq!(dub.audio_stream_index, Some(2));
         }
 
         /// Dark's KONTRAST dual release: German original first, English dub
@@ -791,7 +847,7 @@ mod tests {
 
         #[test]
         fn original_choice_picks_the_original_track() {
-            let probe = dual().with_audio_language(Some("de"));
+            let probe = dual().with_audio_language(Some("de"), None);
             assert_eq!(probe.audio_stream_index, Some(1));
             assert_eq!(probe.audio_codec.as_deref(), Some("eac3"));
             assert!(probe.audio_is_first());
@@ -799,7 +855,7 @@ mod tests {
 
         #[test]
         fn english_choice_picks_the_dub() {
-            let probe = dual().with_audio_language(Some("en"));
+            let probe = dual().with_audio_language(Some("en"), None);
             assert_eq!(probe.audio_stream_index, Some(2));
             assert_eq!(probe.audio_codec.as_deref(), Some("aac"));
             assert!(!probe.audio_is_first());
@@ -807,13 +863,13 @@ mod tests {
 
         #[test]
         fn missing_language_falls_back_to_the_default_track() {
-            let probe = dual().with_audio_language(Some("fr"));
+            let probe = dual().with_audio_language(Some("fr"), None);
             assert_eq!(probe.audio_stream_index, Some(1));
         }
 
         #[test]
         fn no_choice_keeps_the_probe_pick() {
-            assert_eq!(dual().with_audio_language(None).audio_stream_index, Some(2));
+            assert_eq!(dual().with_audio_language(None, None).audio_stream_index, Some(2));
         }
     }
 
@@ -1223,7 +1279,7 @@ JSON"#,
             assert_eq!(languages, [Some("de"), Some("en")]);
             // Without a choice the English-first default stands.
             assert_eq!(probe.audio_stream_index, Some(2));
-            let original = probe.clone().with_audio_language(Some("de"));
+            let original = probe.clone().with_audio_language(Some("de"), None);
             assert_eq!((original.audio_stream_index, original.audio_codec.as_deref()), (Some(1), Some("eac3")));
             assert!(!original.audio_copyable());
         }
